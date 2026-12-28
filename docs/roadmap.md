@@ -1,26 +1,52 @@
-# Joinery J0 → J1 Roadmap & First PR Proposal
+# Joinery Implementation Roadmap
 
-Follows `02-joinery-implementation-roadmap.md`. No code edits to Slipcase until J6.
+Follows the phased dependency gates from discovery (`J0`) through two-consumer stabilization (`J7`). No code edits to Slipcase until after `J6`. Default branch is **`main`**.
 
-## J0 status (2026-12-28)
-- `J0-01`: Repo `Elemental-Development-Engineering/Joinery` confirmed public & empty (`size: 0`, default branch `main`), **NOT YET** in `gh-malcador` GitHub App installation. Owner action required before pushing.
-- `J0-02`: Slipcase `master` @ `b903a064e1e26749be7a617ae450414f7482ae6d` inspected; inventory written to `docs/baseline/slipcase-inventory.md`.
-- `J0-03`: Prior clean-commit full acceptance report `20261216T203640Z-all` verified (PASS 19, FAIL 0, BLOCKED 0, SKIPPED 0, MANUAL_REQUIRED 2). Lab healthy at `127.0.0.1:18100`.
-- `J0-04`: Architecture ADRs J-001..J-010 confirmed from `01-joinery-technical-design.md` (no material deviations found in baseline code).
-- `J0-05`: First J1 vertical slice defined below.
+## J0 — Discovery & baseline (complete, PR #1)
 
-## Proposed first implementation PR (J1 — standalone skeleton & synthetic reference slice)
-- **Branch:** `malcador/j1-skeleton-reference-app` (base `main`, draft PR)
-- **Scope:**
-  - Initialize MIT repository skeleton (`README.md`, `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `AGENTS.md`, `pyproject.toml`, `uv.lock`, `Makefile`).
-  - Note: Proposed CI workflow placed under `docs/ci-proposed.yml` if `gh-malcador` lacks `workflows` permission.
-  - Extract pure zero-coupling primitives from Slipcase (`errors.py`, `fs.py`, `storage.py`, `catalog_lock.py` → `InstanceLock`, `db/engine.py`, `db/migrations.py`, `db/readiness.py`) into `packages/python/src/joinery/`.
-  - Add tiny synthetic `examples/reference-app/` (`collection` + `item` domain, REST API, minimal SPA, single-instance lock, `/healthz` + `/readyz`).
-  - Add wheel build & install-from-wheel verification test.
-- **Exit gate:**
-  - `make lint`, `make test` pass;
-  - Synthetic item persists across container restart on local volume;
-  - Fresh DB & non-empty DB migration checks pass;
-  - Second server process refuses the same data directory (`InstanceLock`);
-  - Auth-required routes are not anonymously accessible;
-  - Wheel installs cleanly into a separate venv with import boundary check (no domain imports in `joinery.*`).
+- **Repository status:** `Elemental-Development-Engineering/Joinery` created (public, MIT `LICENSE`, default branch `main`). Repository-scoped app installation access is active.
+- **Namespace availability check (2026-12-28, read-only, nothing published):**
+  - PyPI `elemental-joinery`: HTTP 404 (currently unclaimed; not trademark clearance).
+  - npm `@elemental-joinery/ui`: HTTP 404 (currently unclaimed; npm org page returned HTTP 403 — confirm org ownership before any future publish).
+- **Slipcase baseline:** `master` @ `b903a064e1e26749be7a617ae450414f7482ae6d` (`1.0.0-rc.3`, API `1`, schema `db006_proposals`), documented in [`docs/baseline/slipcase-inventory.md`](baseline/slipcase-inventory.md).
+- **Acceptance evidence distinction:** The recorded Slipcase acceptance report (`20261216T203640Z-all`: PASS 19, FAIL 0, BLOCKED 0, SKIPPED 0, MANUAL_REQUIRED 2) is **historical discovery evidence only** — **fresh acceptance execution is required before Slipcase adoption (`S0`/`S2`)**.
+- **Architecture decisions:** ADRs `J-001`..`J-010` approved in [`docs/architecture.md`](architecture.md).
+
+## Foundation gates (`J1`–`J6`)
+
+### J1 — Skeleton, core primitives, and synthetic reference app (in review, PR #2)
+- Pure domain-agnostic primitives (`errors`, `fs`, `storage`, `lock`, `db/{engine,migrations,readiness}`, `contracts/{actor,pagination}`).
+- App-owned **Alembic** migration integration with pre-migration SQLite snapshot, schema readiness (`EMPTY`/`BEHIND`/`UP_TO_DATE`/`UNSUPPORTED_FUTURE`/`DIVERGENT`), and rollback tests.
+- Exclusive non-predictable filesystem probes, symlink refusal, and `InstanceLock` regular-file verification + exception-safe release.
+- Synthetic `examples/reference-app/` (typed collection/item commands & queries, REST API, fail-closed auth, minimal self-contained UI listing authenticated records, non-root container consuming installed wheel, local persistent volume, loopback-only bind, restart persistence, second-container lock refusal).
+- Reproducible `make wheel-check` installing locked runtime deps into a unique temp venv outside the source tree, plus proposed CI (`docs/ci-proposed.yml`) covering lock check, lint, strict mypy, pytest, wheel install, container smoke, secret scan, and dependency/license check.
+
+### J2 — Identity, command pipeline, proposals & audit
+- Owner claim, private bootstrap, Argon2id sessions, CSRF, host/origin/proxy validation, rate limits, scoped agent tokens with sponsor intersection, `ActorResolver`.
+- Transaction runner (idempotency, revisions, savepoint invariants, dry-run, review hook, audit + FTS hook).
+- Generic proposal lifecycle (`PENDING`/`APPROVED`/`REJECTED`/`WITHDRAWN`), approval revalidation, atomic apply; Slipcase break-glass stays app-adapter only.
+
+### J3 — Agent interoperability, client tooling & search
+- OpenAPI snapshots & TS types, thin CLI helpers, FTS5 query escaping/rebuild with ACL before pagination.
+- MCP Streamable HTTP (`mcp==2.3.0`, disabled by default, bearer gate, bounded schemas/outputs) + fresh-client interop testing.
+
+### J4 — Durable jobs, content-addressed assets, images & safe URL ingestion
+- Persistent bounded queue with leases, retries, recovery, cancellation, and actor revalidation.
+- **Asset storage (`joinery.assets`):** SHA-256 content-addressed immutable local blobs (`/data/assets/blobs/sha256/...`), attachment reference resolver (many memberships per blob, independent provenance, no cross-ACL existence oracle), quotas, dry-run GC with grace period.
+- **Image processing (`joinery.images`):** bounded streaming uploads (default 15 MiB / 40 MP / 2 concurrent decodes), format sniff, JPEG/PNG/WebP + optional decode-only HEIC (`pi-heif`, LGPL), EXIF/GPS stripping, sanitized masters + versioned thumbnails (`~320px`, `~1200px`), no raw original retention by default, private authenticated serving.
+- **Safe public URL ingestion (`joinery.ingest`):** strict separation between `save_link` (zero network) and explicit disabled-by-default `fetch_link_metadata` / `import_remote_image` (`links:fetch` scope); HTTPS/443 only, DNS IP pinning, no private/LAN/metadata/redirect downgrades, no cookies/proxy leakage, bounded decode, inert OpenGraph parse, untrusted data labeling.
+
+### J5 — Backup, restore, shared UI & release tooling
+- Maintenance gate, online SQLite snapshot + immutable media manifest + checksums (secrets excluded, restored agent tokens inert by default).
+- Isolated fresh restore with zip/path/hash/schema checks and fault injection before/after promotion.
+- Accessible `@elemental-joinery/ui` primitives (design tokens, shell, auth/setup, token wizard, review diff, job status, image uploader/lightbox, provenance chip) with zero third-party requests.
+- Doctor/backup/restore/installer templates, multiarch builds, SBOM, license verification.
+
+### J6 — Foundation `0.1` candidate gate
+- Pin candidate commit/wheel/tarball digests, complete reference acceptance, threat-model review, perf benchmarks, compatibility matrix.
+
+## Consumer gates (separate repos, after `J6`)
+
+- **S0–S2 — Slipcase adoption:** Fresh baseline acceptance, incremental compatibility-preserving PRs (`S1-A`..`S1-D`), synthetic pre-adoption archive restore + rollback drill, API/MCP/CLI parity gate.
+- **C0–C3 — Corkboard:** Product spec & ACL design (`C0`), core boards/pins/memberships/tags/favorites/inbox + local media (`C1`), agent tools + safe URL fetch + curation/proposals (`C2`), restore/export round-trip + perf/a11y/security hardening (`C3`).
+- **J7 — Two-consumer stabilization:** Freeze/internalize unused abstractions, document extension recipes for future **Docket** and **Homestead** (out of V1 scope).

@@ -3,8 +3,8 @@
 - **Source repository:** `Elemental-Development-Engineering/Slipcase`
 - **Default branch / commit:** `master` @ `b903a064e1e26749be7a617ae450414f7482ae6d`
 - **Version:** `1.0.0-rc.3` · API `1` · Schema `db006_proposals`
-- **Inspected:** 2026-12-28 (read-only via `elemental-dev`; working tree clean)
-- **Prior baseline acceptance:** `20261216T203640Z-all` (exit 0 — PASS: 19, FAIL: 0, BLOCKED: 0, SKIPPED: 0, MANUAL_REQUIRED: 2)
+- **Inspected:** 2026-12-28 (read-only; working tree clean)
+- **Historical acceptance report (discovery only):** `20261216T203640Z-all` (exit 0 — PASS: 19, FAIL: 0, BLOCKED: 0, SKIPPED: 0, MANUAL_REQUIRED: 2). **Not a substitute for fresh acceptance execution prior to Slipcase adoption (`S0`/`S2`).**
 
 ## Classification legend
 - **extract**: Pure / domain-agnostic code suitable to lift directly into `joinery.*` with minimal refactoring.
@@ -34,13 +34,8 @@
 | Domain / Providers / AI | `domain/catalog*.py`, `domain/activity.py`, `providers/{openlibrary,tmdb,mock}.py`, `ai/*`, `services/ai_staging.py` | Slipcase catalog, barcode, reading/viewing activity, metadata providers | **app-only** | Stays strictly inside Slipcase. |
 
 ## First 5 extraction slices (after J0 approval)
-1. **J1 (Foundation skeleton + reference app):** `errors.py`, `fs.py`, `storage.py`, `catalog_lock.py` → `InstanceLock`, `db/engine.py`, `db/migrations.py`, `db/readiness.py` + synthetic `collection`/`item` app + wheel install check.
+1. **J1 (Foundation skeleton + reference app):** `errors.py`, `fs.py`, `storage.py`, `catalog_lock.py` → `InstanceLock`, `db/engine.py`, `db/migrations.py` (app-owned Alembic), `db/readiness.py` + synthetic `collection`/`item` app + wheel install & container smoke tests.
 2. **J2 (Security + pipeline + review):** `security/{actor,passwords,setup_code,tokens,host_origin,origins,proxy,throttle}.py`, `services/pipeline.py`, repository-backed `idempotency`, `audit`, generic proposal state machine.
 3. **J3 (REST/CLI/MCP + search):** OpenAPI/TS generation, FTS5 helpers, `mcp/mount.py`, `mcp/results.py`, generic `RouteTool` helper, fresh-client interop test.
 4. **J4 (Jobs + assets + outbound):** `jobs/queue.py` adapter, `images/{codec,limits,store}.py`, `providers/http.py` + new content-addressed blob/attachment layer and disabled-by-default public HTTPS metadata/image fetch (`links:fetch`).
 5. **J5 (Backup + shared UI + ops):** `portability/gate.py`, snapshot/restore adapter, accessible UI primitives (`@elemental-joinery/ui`), installer/doctor templates, multiarch/SBOM/license tooling.
-
-## Unresolved / compatibility notes
-- **Incompatible image assumption:** Slipcase ties each image row to a single Work/Release/Holding; Corkboard needs content-addressed blobs referenced by multiple Pins/Boards with separate provenance and ACLs. Solution: keep Slipcase layout untouched and build content-addressed attachment store as a new `joinery.assets` module.
-- **Role/scope coupling:** Slipcase `Role` (`admin`/`editor`/`viewer`), `can_review`, and `Scope` (`catalog:*`, `activity:*`) stay app-owned; Joinery provides generic capability intersection + `ActorResolver`.
-- **Break-glass approval:** Slipcase admin break-glass remains a Slipcase adapter policy, not default behavior for new apps.

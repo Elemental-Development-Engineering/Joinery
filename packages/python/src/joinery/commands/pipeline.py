@@ -111,6 +111,9 @@ class ProposalFiler(Protocol):
         ctx: CommandContext,
         command: Command,
         staged: CommandResult,
+        *,
+        expected_revision: int | None = None,
+        operation_version: int = 1,
     ) -> dict[str, Any]: ...
 
 
@@ -297,15 +300,13 @@ class Pipeline:
                             ErrorCode.REVIEW_REQUIRED,
                             "This operation requires human review before committing.",
                         )
-                    try:
-                        filed = self._proposals.file_proposal(
-                            ctx,
-                            command,
-                            staged,
-                            expected_revision=opts.expected_revision,  # type: ignore[call-arg]
-                        )
-                    except TypeError:
-                        filed = self._proposals.file_proposal(ctx, command, staged)
+                    filed = self._proposals.file_proposal(
+                        ctx,
+                        command,
+                        staged,
+                        expected_revision=opts.expected_revision,
+                        operation_version=1,
+                    )
                     pid = str(filed.get("proposal_id", ""))
                     self._audit.append(
                         conn,
@@ -418,9 +419,14 @@ class Pipeline:
                     tx.rollback()
                 raise
 
+        final_result = (
+            dict(replay_payload)
+            if key_hash is not None and self._idempotency is not None
+            else dict(staged.payload)
+        )
         return MutationOutcome(
             operation=command.operation,
-            result=dict(staged.payload),
+            result=final_result,
             entity_type=staged.entity_type,
             entity_id=staged.entity_id,
             revision=staged.revision,

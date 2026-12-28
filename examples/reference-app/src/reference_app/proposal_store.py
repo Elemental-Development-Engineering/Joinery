@@ -229,6 +229,7 @@ class PipelineProposalFiler:
         staged: CommandResult,
         *,
         expected_revision: int | None = None,
+        operation_version: int = 1,
     ) -> dict[str, Any]:
         payload = command.fingerprint_payload()
         expected_rev = (
@@ -242,7 +243,7 @@ class PipelineProposalFiler:
         )
         op = ProposalOperation(
             op_id=command.operation,
-            version=1,
+            version=operation_version,
             payload=payload,
             resource_id=staged.resource_id or command.target_resource_id(),
             expected_revision=expected_rev,
@@ -294,6 +295,17 @@ def list_authorized_proposals(
         clauses.append("submitter_id = :sid AND submitter_kind = :sk")
         params["sid"] = actor.id
         params["sk"] = actor.kind.value
+    if actor.resource_grants is not None:
+        if not actor.resource_grants:
+            return []
+        rids = sorted(actor.resource_grants)
+        phs = ", ".join(f":rg{i}" for i in range(len(rids)))
+        for i, rv in enumerate(rids):
+            params[f"rg{i}"] = rv
+        clauses.append(
+            f"NOT EXISTS (SELECT 1 FROM json_each(proposals.resource_ids_json) "  # noqa: S608
+            f"WHERE value NOT IN ({phs}))"
+        )
     where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
     with engine.connect() as conn:
         rows = (
@@ -302,9 +314,9 @@ def list_authorized_proposals(
                     "SELECT id, status, submitter_id, submitter_kind, credential_id, "  # noqa: S608
                     "sponsor_id, operations_json, resource_ids_json, rationale, "
                     "review_rationale, reviewer_id, created_at, reviewed_at "
-                    f"FROM proposals {where}ORDER BY created_at DESC LIMIT 200"
+                    f"FROM proposals {where}ORDER BY created_at DESC LIMIT :lim"
                 ),
-                params,
+                {**params, "lim": bounded},
             )
             .mappings()
             .all()

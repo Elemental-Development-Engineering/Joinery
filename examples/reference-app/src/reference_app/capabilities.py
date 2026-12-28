@@ -6,6 +6,8 @@ from joinery.contracts.registry import ApplicationRegistry, OperationSpec
 from joinery.errors import ErrorCode
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import commands
+
 
 class EmptyInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -114,6 +116,7 @@ def build_application_registry() -> ApplicationRegistry:
             output_model=CollectionOut,
             required_scopes=("items:write",),
             human_only=True,
+            command_factory=lambda m: commands.CreateCollectionCmd(title=m.title),  # type: ignore[attr-defined]
             error_codes=(
                 ErrorCode.UNAUTHENTICATED,
                 ErrorCode.FORBIDDEN,

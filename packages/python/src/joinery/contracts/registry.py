@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from joinery.errors import AppError, ErrorCode
 
@@ -34,6 +35,7 @@ class OperationSpec:
     supports_idempotency: bool = True
     supports_dry_run: bool = True
     may_require_review: bool = False
+    command_factory: Callable[[BaseModel], Any] | None = None
     error_codes: tuple[str, ...] = (
         ErrorCode.UNAUTHENTICATED,
         ErrorCode.FORBIDDEN,
@@ -86,6 +88,16 @@ class ApplicationRegistry:
                 continue
             out.append(spec)
         return out
+
+    def build_command(self, operation: str, raw_input: dict[str, Any], *, version: int = 1) -> Any:
+        spec = self.get(operation, version=version)
+        if spec.command_factory is None:
+            raise AppError(422, ErrorCode.VALIDATION_FAILED, "Operation is not a command.")
+        try:
+            validated = spec.input_model.model_validate(raw_input)
+        except ValidationError as exc:
+            raise AppError(422, ErrorCode.VALIDATION_FAILED, "Invalid operation input.") from exc
+        return spec.command_factory(validated)
 
     def export_operation(self, spec: OperationSpec) -> dict[str, Any]:
         return {

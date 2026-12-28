@@ -2,22 +2,18 @@
 
 ## Execution order (`joinery.commands.Pipeline`)
 All operations run inside a single SQLite `BEGIN IMMEDIATE` write transaction:
-1. **Revalidate actor inside transaction** (live session/credential/agent/sponsor status and role).
-2. **Authorize** `human_only`, `required_scopes`, and `target_resource_id()`.
-3. **Check authorized idempotency replay** (only after step 2; namespace = `(actor.id, operation, sha256(key))`). Using stable `actor.id` keeps replay continuity across agent credential rotation while still enforcing current credential validity.
-4. **Enforce optimistic concurrency** (`expected_revision` → `428 PRECONDITION_REQUIRED` when required & missing, `409 REVISION_CONFLICT` when stale, `404 NOT_FOUND` when target missing).
+1. **Sample clock after acquiring the write lock** and **revalidate actor on the same `conn`** (zero separate read connections, zero double rate-limit consumption).
+2. **Authorize** `human_only`, `required_scopes`, `target_resource_id()`, and **`command.authorize(ctx)`** (all operation-specific authorization executes **before** idempotency lookup).
+3. **Authorized idempotency replay**: namespace is `(actor.kind, actor.id, operation, sha256(key))`. Before returning any stored outcome, re-check `require_resource_access(actor, existing.resource_id)`. Fingerprint mismatch returns `409 IDEMPOTENCY_MISMATCH`.
+4. **Optimistic concurrency**: `expected_revision` → `428 PRECONDITION_REQUIRED` when required & missing, `409 REVISION_CONFLICT` when stale, `404 NOT_FOUND` when missing.
 5. **Stage canonical changes inside a SAVEPOINT.**
-6. **Evaluate review policy** (`ReviewPolicy`). If review is required, roll back savepoint and refuse with `409 REVIEW_REQUIRED` until J2-D `ProposalFiler` is attached.
-7. **Dry-run:** roll back savepoint and return preview with zero persistent writes, zero audit events, zero idempotency records, and zero search-index calls.
-8. **Append mandatory redacted audit event** (allowlisted keys + secret-marker redaction). Failure rolls back the entire transaction.
-9. **Invoke transactional `SearchIndexer` hook** (J3 seam). Failure rolls back the entire transaction.
-10. **Store idempotency record** atomically and commit.
+6. **Evaluate review policy** (`ReviewPolicy`). Review-required dry-runs return `{"dry_run": true, "review_required": true, "preview": ...}`. Review-required mutations roll back the outer transaction and refuse with `409 REVIEW_REQUIRED` until J2-D `ProposalFiler` is attached.
+7. **Dry-run:** explicitly roll back the **entire outer write transaction** with zero persistent writes, zero audit events, zero idempotency records, and zero search-index calls.
+8. **Append mandatory fail-closed redacted audit event** (missing allowlist writes `{}`; bounded to `MAX_SUMMARY_KEYS=16`, `MAX_SUMMARY_STRING=120`; reference app logs only structural IDs and changed field names, never free-text titles/names/notes). Failure rolls back everything.
+9. **Invoke transactional `SearchIndexer` hook** (J3 seam). Failure rolls back everything.
+10. **Store explicit replay-safe idempotency metadata** (`entity_type`, `entity_id`, `entity_revision`, `resource_id`, `result`) atomically and commit.
 
-## In-flight authorization semantics
-Revocation and a competing mutation are serialized by SQLite's `BEGIN IMMEDIATE` boundary. A mutation committed before revocation cannot be retroactively undone; a mutation beginning after committed revocation is denied with `401`.
-
-## Audit guarantees
-Audit events are **application-level append-only** (not tamper-proof against a trusted host operator with raw database access). Secrets (passwords, tokens, cookies, CSRF values, setup codes) are never persisted in audit summaries or idempotency records.
-
-## Agent management transactions
-Credential issuance, rotation, revocation, and agent enable/disable continue to use dedicated `BEGIN IMMEDIATE` transactions (`reference_app/agents.py`) enforcing J2-B's manager + sponsor authority invariants.
+## Audit visibility & privacy
+- Audit reading requires explicit human-only **`audit:read`** capability (`owner` only) and unrestricted resource access.
+- Canonical user content lives in application tables; audit summaries avoid duplicating free-text content.
+- Audit events are **application-level append-only** (not tamper-proof against a trusted host operator with raw database access).

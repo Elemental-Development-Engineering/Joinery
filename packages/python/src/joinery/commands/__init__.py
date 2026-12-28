@@ -1,15 +1,24 @@
 """Transactional command pipeline, idempotency, and redacted audit primitives."""
 
-from joinery.commands.audit import AuditEvent, AuditStore, build_audit_event, redact_summary
+from joinery.commands.audit import (
+    MAX_SUMMARY_KEYS,
+    MAX_SUMMARY_STRING,
+    AuditEvent,
+    AuditStore,
+    build_audit_event,
+    redact_summary,
+)
 from joinery.commands.idempotency import (
     DEFAULT_RETENTION_SECONDS,
     MAX_KEY_LENGTH,
+    MAX_RETENTION_SECONDS,
     IdempotencyRecord,
     IdempotencyStore,
     canonical_json,
     hash_idempotency_key,
     request_fingerprint,
     validate_idempotency_key,
+    validate_retention_seconds,
 )
 from joinery.commands.pipeline import (
     Command,
@@ -26,6 +35,9 @@ from joinery.commands.pipeline import (
 __all__ = [
     "DEFAULT_RETENTION_SECONDS",
     "MAX_KEY_LENGTH",
+    "MAX_RETENTION_SECONDS",
+    "MAX_SUMMARY_KEYS",
+    "MAX_SUMMARY_STRING",
     "AuditEvent",
     "AuditStore",
     "Command",
@@ -45,4 +57,5 @@ __all__ = [
     "redact_summary",
     "request_fingerprint",
     "validate_idempotency_key",
+    "validate_retention_seconds",
 ]

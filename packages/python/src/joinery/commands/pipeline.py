@@ -18,6 +18,7 @@ from joinery.commands.idempotency import (
     hash_idempotency_key,
     request_fingerprint,
     validate_idempotency_key,
+    validate_retention_seconds,
 )
 from joinery.contracts.actor import Actor
 from joinery.db.engine import WRITE_OPTIONS
@@ -50,8 +51,9 @@ class CommandResult:
     entity_id: str
     revision: int | None
     payload: dict[str, Any]
+    resource_id: str | None = None
     audit_summary: dict[str, Any] = field(default_factory=dict)
-    allowed_audit_keys: frozenset[str] | None = None
+    allowed_audit_keys: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +91,8 @@ class Command(Protocol):
 
     def target_resource_id(self) -> str | None: ...
 
+    def authorize(self, ctx: CommandContext) -> None: ...
+
     def fingerprint_payload(self) -> dict[str, Any]: ...
 
     def current_revision(self, ctx: CommandContext) -> int | None: ...
@@ -113,23 +117,23 @@ class SearchIndexer(Protocol):
     def index_change(self, ctx: CommandContext, result: CommandResult) -> None: ...
 
 
-ActorRevalidator = Callable[[Connection], Actor]
+ActorRevalidator = Callable[[Connection, float], Actor]
 
 
 class Pipeline:
     """Authoritative transactional mutation boundary.
 
     Execution order inside a single ``BEGIN IMMEDIATE`` transaction:
-      1. Revalidate current actor authority inside the transaction.
-      2. Enforce human-only, scope, and resource permissions.
-      3. Check authorized idempotency replay (revalidating access first).
+      1. Sample clock after acquiring the write lock and revalidate actor on ``conn``.
+      2. Enforce human-only, scope, target resource, AND ``command.authorize(ctx)``.
+      3. Check authorized idempotency replay (re-checking stored ``resource_id`` access).
       4. Enforce optimistic concurrency ``expected_revision`` precondition.
       5. Stage domain changes inside a SAVEPOINT.
-      6. Evaluate review policy (roll back savepoint if review required).
-      7. On ``dry_run=True``, roll back savepoint and return preview only.
-      8. Append mandatory redacted audit event (failure rolls back everything).
+      6. Evaluate review policy (roll back outer tx if review required & no filer).
+      7. On ``dry_run=True``, explicitly roll back the outer write transaction.
+      8. Append mandatory fail-closed redacted audit event (failure rolls back everything).
       9. Invoke transactional search-index hook (failure rolls back everything).
-     10. Store idempotency record atomically and commit.
+     10. Store explicit replay-safe idempotency metadata atomically and commit.
     """
 
     def __init__(
@@ -162,6 +166,13 @@ class Pipeline:
         opts = options or MutationOptions()
         key_hash: str | None = None
         if opts.idempotency_key is not None:
+            if self._idempotency is None:
+                raise AppError(
+                    400,
+                    ErrorCode.VALIDATION_FAILED,
+                    "Idempotency-Key is not supported on this endpoint.",
+                )
+            validate_retention_seconds(opts.idempotency_ttl_seconds)
             valid_key = validate_idempotency_key(opts.idempotency_key)
             key_hash = hash_idempotency_key(valid_key)
 
@@ -170,86 +181,121 @@ class Pipeline:
             payload=command.fingerprint_payload(),
             expected_revision=opts.expected_revision,
         )
-        now = self._clock()
 
-        with self._engine.connect().execution_options(**WRITE_OPTIONS) as conn, conn.begin():
-            # 1. Transactional actor revalidation
-            actor = actor_revalidator(conn)
+        with self._engine.connect().execution_options(**WRITE_OPTIONS) as conn:
+            tx = conn.begin()
+            try:
+                # 1. Sample clock AFTER write lock and revalidate actor on same connection
+                now = self._clock()
+                actor = actor_revalidator(conn, now)
 
-            # 2. Scope, human-only, and resource authorization
-            if command.human_only:
-                require_human_actor(actor)
-            require_scopes(actor, command.required_scopes)
-            resource_id = command.target_resource_id()
-            if resource_id is not None:
-                require_resource_access(actor, resource_id)
+                # 2. Scope, human-only, resource, and operation-specific authorization
+                if command.human_only:
+                    require_human_actor(actor)
+                require_scopes(actor, command.required_scopes)
+                resource_id = command.target_resource_id()
+                if resource_id is not None:
+                    require_resource_access(actor, resource_id)
 
-            ctx = CommandContext(conn=conn, actor=actor, request_id=request_id, now=now)
+                ctx = CommandContext(conn=conn, actor=actor, request_id=request_id, now=now)
+                command.authorize(ctx)
 
-            # 3. Authorized idempotency replay (namespace = stable actor_id + operation + key)
-            if not opts.dry_run and key_hash is not None and self._idempotency is not None:
-                existing = self._idempotency.lookup(
-                    conn,
-                    actor_id=actor.id,
-                    operation=command.operation,
-                    key_sha256=key_hash,
-                    now=now,
-                )
-                if existing is not None:
-                    if existing.fingerprint != fp:
+                # 3. Authorized idempotency replay (namespace = kind + stable actor_id + op + key)
+                if not opts.dry_run and key_hash is not None and self._idempotency is not None:
+                    existing = self._idempotency.lookup(
+                        conn,
+                        actor_kind=actor.kind.value,
+                        actor_id=actor.id,
+                        operation=command.operation,
+                        key_sha256=key_hash,
+                        now=now,
+                    )
+                    if existing is not None:
+                        if existing.resource_id is not None:
+                            require_resource_access(actor, existing.resource_id)
+                        if existing.fingerprint != fp:
+                            raise AppError(
+                                409,
+                                ErrorCode.IDEMPOTENCY_MISMATCH,
+                                "Idempotency key was reused with a different request payload.",
+                            )
+                        tx.rollback()
+                        return MutationOutcome(
+                            operation=command.operation,
+                            result=dict(existing.result),
+                            entity_type=existing.entity_type,
+                            entity_id=existing.entity_id,
+                            revision=existing.entity_revision,
+                            replayed=True,
+                        )
+
+                # 4. Optimistic concurrency precondition
+                if command.requires_expected_revision and opts.expected_revision is None:
+                    raise AppError(
+                        428,
+                        ErrorCode.PRECONDITION_REQUIRED,
+                        "An expected revision precondition is required for this update.",
+                    )
+                if opts.expected_revision is not None:
+                    current_rev = command.current_revision(ctx)
+                    if current_rev is None:
+                        raise AppError(404, ErrorCode.NOT_FOUND, "Target record not found.")
+                    if current_rev != opts.expected_revision:
                         raise AppError(
                             409,
-                            ErrorCode.IDEMPOTENCY_MISMATCH,
-                            "Idempotency key was reused with a different request payload.",
+                            ErrorCode.REVISION_CONFLICT,
+                            "Record revision does not match expected revision.",
                         )
+
+                # 5. Stage canonical changes inside a savepoint
+                savepoint = conn.begin_nested()
+                try:
+                    staged = command.execute(ctx)
+                except Exception:
+                    savepoint.rollback()
+                    raise
+
+                # 6. Review policy evaluation
+                needs_review = (
+                    self._review.requires_review(actor, command, staged)
+                    if self._review is not None
+                    else False
+                )
+                if needs_review:
+                    savepoint.rollback()
+                    if opts.dry_run:
+                        tx.rollback()
+                        return MutationOutcome(
+                            operation=command.operation,
+                            result=dict(staged.payload),
+                            entity_type=staged.entity_type,
+                            entity_id=staged.entity_id,
+                            revision=staged.revision,
+                            dry_run=True,
+                            review_required=True,
+                        )
+                    if self._proposals is None:
+                        tx.rollback()
+                        raise AppError(
+                            409,
+                            ErrorCode.REVIEW_REQUIRED,
+                            "This operation requires human review before committing.",
+                        )
+                    filed = self._proposals.file_proposal(ctx, command, staged)
+                    tx.commit()
                     return MutationOutcome(
                         operation=command.operation,
-                        result=dict(existing.result),
-                        entity_type=str(existing.result.get("_entity_type", "")),
-                        entity_id=str(existing.result.get("id", "")),
-                        revision=(
-                            int(existing.result["revision"])
-                            if isinstance(existing.result.get("revision"), int)
-                            else None
-                        ),
-                        replayed=True,
+                        result=filed,
+                        entity_type=staged.entity_type,
+                        entity_id=staged.entity_id,
+                        revision=staged.revision,
+                        review_required=True,
                     )
 
-            # 4. Optimistic concurrency precondition
-            if command.requires_expected_revision and opts.expected_revision is None:
-                raise AppError(
-                    428,
-                    ErrorCode.PRECONDITION_REQUIRED,
-                    "An expected revision precondition is required for this update.",
-                )
-            if opts.expected_revision is not None:
-                current_rev = command.current_revision(ctx)
-                if current_rev is None:
-                    raise AppError(404, ErrorCode.NOT_FOUND, "Target record not found.")
-                if current_rev != opts.expected_revision:
-                    raise AppError(
-                        409,
-                        ErrorCode.REVISION_CONFLICT,
-                        "Record revision does not match expected revision.",
-                    )
-
-            # 5. Stage canonical changes inside a savepoint
-            savepoint = conn.begin_nested()
-            try:
-                staged = command.execute(ctx)
-            except Exception:
-                savepoint.rollback()
-                raise
-
-            # 6. Review policy evaluation
-            needs_review = (
-                self._review.requires_review(actor, command, staged)
-                if self._review is not None
-                else False
-            )
-            if needs_review:
-                savepoint.rollback()
+                # 7. Dry-run explicitly rolls back the ENTIRE outer write transaction
                 if opts.dry_run:
+                    savepoint.rollback()
+                    tx.rollback()
                     return MutationOutcome(
                         operation=command.operation,
                         result=dict(staged.payload),
@@ -257,70 +303,51 @@ class Pipeline:
                         entity_id=staged.entity_id,
                         revision=staged.revision,
                         dry_run=True,
-                        review_required=True,
                     )
-                if self._proposals is None:
-                    raise AppError(
-                        409,
-                        ErrorCode.REVIEW_REQUIRED,
-                        "This operation requires human review before committing.",
-                    )
-                filed = self._proposals.file_proposal(ctx, command, staged)
-                return MutationOutcome(
+
+                savepoint.commit()
+
+                # 8. Mandatory fail-closed redacted audit event
+                event = build_audit_event(
+                    actor=actor,
                     operation=command.operation,
-                    result=filed,
+                    request_id=request_id,
                     entity_type=staged.entity_type,
                     entity_id=staged.entity_id,
-                    revision=staged.revision,
-                    review_required=True,
+                    entity_revision=staged.revision,
+                    summary=staged.audit_summary,
+                    occurred_at=now,
+                    allowed_summary_keys=staged.allowed_audit_keys,
                 )
+                self._audit.append(conn, event)
 
-            # 7. Dry-run rolls back savepoint cleanly with zero persistent side effects
-            if opts.dry_run:
-                savepoint.rollback()
-                return MutationOutcome(
-                    operation=command.operation,
-                    result=dict(staged.payload),
-                    entity_type=staged.entity_type,
-                    entity_id=staged.entity_id,
-                    revision=staged.revision,
-                    dry_run=True,
-                )
+                # 9. Transactional search-index hook
+                if self._search is not None:
+                    self._search.index_change(ctx, staged)
 
-            # Release savepoint into outer BEGIN IMMEDIATE transaction
-            savepoint.commit()
-
-            # 8. Mandatory redacted audit event (failure rolls back canonical write)
-            event = build_audit_event(
-                actor=actor,
-                operation=command.operation,
-                request_id=request_id,
-                entity_type=staged.entity_type,
-                entity_id=staged.entity_id,
-                entity_revision=staged.revision,
-                summary=staged.audit_summary,
-                occurred_at=now,
-                allowed_summary_keys=staged.allowed_audit_keys,
-            )
-            self._audit.append(conn, event)
-
-            # 9. Transactional search-index hook (failure rolls back canonical write)
-            if self._search is not None:
-                self._search.index_change(ctx, staged)
-
-            # 10. Atomic idempotency record persistence
-            if key_hash is not None and self._idempotency is not None:
-                self._idempotency.store(
-                    conn,
-                    IdempotencyRecord(
-                        actor_id=actor.id,
-                        operation=command.operation,
-                        key_sha256=key_hash,
-                        fingerprint=fp,
-                        result=dict(staged.payload),
-                        expires_at=now + opts.idempotency_ttl_seconds,
-                    ),
-                )
+                # 10. Atomic replay-safe idempotency persistence
+                if key_hash is not None and self._idempotency is not None:
+                    self._idempotency.store(
+                        conn,
+                        IdempotencyRecord(
+                            actor_kind=actor.kind.value,
+                            actor_id=actor.id,
+                            operation=command.operation,
+                            key_sha256=key_hash,
+                            fingerprint=fp,
+                            entity_type=staged.entity_type,
+                            entity_id=staged.entity_id,
+                            entity_revision=staged.revision,
+                            resource_id=staged.resource_id,
+                            result=dict(staged.payload),
+                            expires_at=now + opts.idempotency_ttl_seconds,
+                        ),
+                    )
+                tx.commit()
+            except Exception:
+                if tx.is_active:
+                    tx.rollback()
+                raise
 
         return MutationOutcome(
             operation=command.operation,

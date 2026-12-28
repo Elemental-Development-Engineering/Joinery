@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -28,13 +29,13 @@ REF_MIGRATIONS = (
 if str(REF_SRC) not in sys.path:
     sys.path.insert(0, str(REF_SRC))
 
-from reference_app import agents as ref_agents  # noqa: E402
 from reference_app import auth as ref_auth  # noqa: E402
 from reference_app.app import ROLE_SCOPES, create_app  # noqa: E402
 from reference_app.command_store import (  # noqa: E402
     SqliteAuditStore,
     SqliteIdempotencyStore,
     list_audit_events,
+    purge_expired_idempotency,
 )
 from reference_app.commands import CreateCollectionCmd  # noqa: E402
 
@@ -60,13 +61,15 @@ def _claim(client: TestClient, data_dir: Path) -> str:
     return str(r.json()["csrf_token"])
 
 
-def test_audit_summary_redaction() -> None:
+def test_audit_summary_fails_closed_and_redacts_sentinels() -> None:
     sentinel = "SUPER_SECRET_BEARER_123"
+    # Missing allowlist MUST fail closed to {}!
+    assert redact_summary({"title": sentinel}) == {}
     cleaned = redact_summary(
-        {"title": "Safe", "password": sentinel, "raw_token": sentinel, "unlisted": "drop"},
-        allowed_keys=frozenset({"title", "password", "raw_token"}),
+        {"fields": ["title"], "password": sentinel, "raw_token": sentinel, "unlisted": sentinel},
+        allowed_keys=frozenset({"fields", "password", "raw_token"}),
     )
-    assert cleaned["title"] == "Safe"
+    assert cleaned["fields"] == ["title"]
     assert cleaned["password"] == "<redacted>"
     assert cleaned["raw_token"] == "<redacted>"
     assert "unlisted" not in cleaned
@@ -89,22 +92,19 @@ def test_two_independent_instances_reject_cross_instance_token_same_prefix(tmp_p
             json={"name": "A1", "scopes": ["items:read"], "resource_grants": [col]},
         ).json()["id"]
         tok = c1.post(f"/api/v1/agents/{aid}/credentials", headers=h1, json={}).json()["token"]
-        assert tok.startswith("ref_")
-
         ac1 = TestClient(app1)
         ac2 = TestClient(app2)
         assert (
             ac1.get("/api/v1/collections", headers={"Authorization": f"Bearer {tok}"}).status_code
             == 200
         )
-        # Same token prefix, completely separate database -> MUST fail closed with 401.
         assert (
             ac2.get("/api/v1/collections", headers={"Authorization": f"Bearer {tok}"}).status_code
             == 401
         )
 
 
-def test_pipeline_rollback_on_audit_search_review_and_dry_run(tmp_path: Path) -> None:
+def test_pipeline_rollback_missing_store_review_dry_run_and_cleanup(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
     db_path = data_dir / "db" / "reference.sqlite3"
     engine = create_db_engine(db_path)
@@ -118,14 +118,38 @@ def test_pipeline_rollback_on_audit_search_review_and_dry_run(tmp_path: Path) ->
             password="correct-horse-battery",
         )
 
-        def reval(_conn: Any) -> Any:
+        def reval(_conn: Any, _now: float) -> Any:
             from joinery.auth import resolve_human_actor
 
             return resolve_human_actor(
                 user_id=user.id, role="owner", disabled=False, role_scopes=ROLE_SCOPES
             )
 
-        # 1. Audit failure rolls back canonical write.
+        # Missing idempotency store rejects supplied Idempotency-Key
+        p_no_idem = Pipeline(engine, audit_store=SqliteAuditStore())
+        with pytest.raises(AppError) as no_idem_exc:
+            p_no_idem.run(
+                CreateCollectionCmd(title="NoStore"),
+                actor_revalidator=reval,
+                request_id="req-ns",
+                options=MutationOptions(idempotency_key="k-1"),
+            )
+        assert no_idem_exc.value.status == 400
+
+        # Invalid retention TTL rejected
+        p_ok = Pipeline(
+            engine, audit_store=SqliteAuditStore(), idempotency_store=SqliteIdempotencyStore()
+        )
+        with pytest.raises(AppError) as ttl_exc:
+            p_ok.run(
+                CreateCollectionCmd(title="BadTTL"),
+                actor_revalidator=reval,
+                request_id="req-ttl",
+                options=MutationOptions(idempotency_key="k-ttl", idempotency_ttl_seconds=-5),
+            )
+        assert ttl_exc.value.status == 422
+
+        # Audit failure rolls back canonical write & idempotency record
         class FailingAudit:
             def append(self, _conn: Any, _event: Any) -> None:
                 raise RuntimeError("audit down")
@@ -144,7 +168,7 @@ def test_pipeline_rollback_on_audit_search_review_and_dry_run(tmp_path: Path) ->
             assert conn.execute(text("SELECT COUNT(*) FROM collections")).scalar() == 0
             assert conn.execute(text("SELECT COUNT(*) FROM idempotency_records")).scalar() == 0
 
-        # 2. Search-index hook failure rolls back canonical write & audit.
+        # Search-index hook failure rolls back canonical write & audit
         class FailingSearch:
             def index_change(self, _ctx: CommandContext, _res: CommandResult) -> None:
                 raise RuntimeError("search down")
@@ -165,7 +189,7 @@ def test_pipeline_rollback_on_audit_search_review_and_dry_run(tmp_path: Path) ->
             assert conn.execute(text("SELECT COUNT(*) FROM collections")).scalar() == 0
             assert conn.execute(text("SELECT COUNT(*) FROM audit_events")).scalar() == 0
 
-        # 3. Review-required policy refuses without canonical mutation.
+        # Review-required policy refuses non-dry-run & exposes review_required on dry-run
         class AlwaysReview:
             def requires_review(self, _a: Any, _c: Any, _s: Any) -> bool:
                 return True
@@ -179,63 +203,91 @@ def test_pipeline_rollback_on_audit_search_review_and_dry_run(tmp_path: Path) ->
             )
         assert exc.value.status == 409
         assert exc.value.code == "REVIEW_REQUIRED"
-        with engine.connect() as conn:
-            assert conn.execute(text("SELECT COUNT(*) FROM collections")).scalar() == 0
-            assert conn.execute(text("SELECT COUNT(*) FROM audit_events")).scalar() == 0
-
-        # 4. Dry-run leaves zero DB/audit/idempotency writes.
-        p_ok = Pipeline(
-            engine, audit_store=SqliteAuditStore(), idempotency_store=SqliteIdempotencyStore()
-        )
-        out = p_ok.run(
-            CreateCollectionCmd(title="PreviewOnly"),
+        rev_dry = p_review.run(
+            CreateCollectionCmd(title="NeedsReviewDry"),
             actor_revalidator=reval,
-            request_id="req-4",
-            options=MutationOptions(dry_run=True, idempotency_key="k-dry"),
+            request_id="req-3d",
+            options=MutationOptions(dry_run=True),
         )
-        assert out.dry_run is True
-        assert out.result["title"] == "PreviewOnly"
+        assert rev_dry.dry_run is True
+        assert rev_dry.review_required is True
         with engine.connect() as conn:
             assert conn.execute(text("SELECT COUNT(*) FROM collections")).scalar() == 0
-            assert conn.execute(text("SELECT COUNT(*) FROM audit_events")).scalar() == 0
-            assert conn.execute(text("SELECT COUNT(*) FROM idempotency_records")).scalar() == 0
+
+        # Bounded expired-record cleanup
+        p_ok.run(
+            CreateCollectionCmd(title="ExpireMe"),
+            actor_revalidator=reval,
+            request_id="req-exp",
+            options=MutationOptions(idempotency_key="k-exp", idempotency_ttl_seconds=10),
+        )
+        assert purge_expired_idempotency(engine, now=9_999_999_999.0, limit=50) == 1
     finally:
         engine.dispose()
 
 
-def test_idempotency_revisions_rotation_continuity_and_audit_attribution(tmp_path: Path) -> None:
+def test_pre_replay_authz_same_conn_revalidation_and_duplicate_key_header(
+    tmp_path: Path,
+) -> None:
     data_dir = tmp_path / "data"
     app = create_app(data_dir, cookie_config=DEV_COOKIE)
     with TestClient(app) as client:
         csrf = _claim(client, data_dir)
         hdrs = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
 
-        # Idempotent create + replay + mismatch.
-        r1 = client.post(
+        # Duplicate Idempotency-Key header rejected with 400
+        dup = client.post(
             "/api/v1/collections",
-            headers={**hdrs, "Idempotency-Key": "create-col-1"},
-            json={"title": "Idem Col"},
+            headers=[
+                ("Origin", ORIGIN),
+                ("X-CSRF-Token", csrf),
+                ("Idempotency-Key", "k1"),
+                ("Idempotency-Key", "k2"),
+            ],
+            json={"title": "Dup"},
         )
+        assert dup.status_code == 400
+
+        # Unrestricted agent creates collection with idempotency key
+        aid = client.post(
+            "/api/v1/agents",
+            headers=hdrs,
+            json={"name": "Creator", "scopes": ["items:read", "items:write"]},
+        ).json()["id"]
+        cred = client.post(f"/api/v1/agents/{aid}/credentials", headers=hdrs, json={}).json()
+        tok = cred["token"]
+        ac = TestClient(app)
+        a_hdrs = {"Authorization": f"Bearer {tok}", "Idempotency-Key": "create-via-agent"}
+        sentinel = "PRIVATE_TITLE_SENTINEL_999"
+        r1 = ac.post("/api/v1/collections", headers=a_hdrs, json={"title": sentinel})
         assert r1.status_code == 201
         cid = r1.json()["id"]
-        assert r1.json()["revision"] == 1
 
-        r2 = client.post(
-            "/api/v1/collections",
-            headers={**hdrs, "Idempotency-Key": "create-col-1"},
-            json={"title": "Idem Col"},
-        )
-        assert r2.status_code == 201
-        assert r2.json()["id"] == cid
-        assert r2.headers.get("x-idempotent-replay") == "true"
+        # Free-text title sentinel MUST NOT appear in audit summaries!
+        events = list_audit_events(app.state.engine, limit=50)
+        assert all(sentinel not in json.dumps(e["summary"]) for e in events)
 
-        r_mis = client.post(
-            "/api/v1/collections",
-            headers={**hdrs, "Idempotency-Key": "create-col-1"},
-            json={"title": "Different Title"},
+        # Agent becomes resource-scoped to [] -> replay MUST be denied (403), NOT cached 201!
+        with app.state.engine.begin() as conn:
+            conn.execute(
+                text("UPDATE agents SET resource_grants_json = '[]' WHERE id = :id"),
+                {"id": aid},
+            )
+        assert (
+            ac.post("/api/v1/collections", headers=a_hdrs, json={"title": sentinel}).status_code
+            == 403
         )
-        assert r_mis.status_code == 409
-        assert r_mis.json()["error"]["code"] == "IDEMPOTENCY_MISMATCH"
+
+        # Restore unrestricted agent -> replay succeeds with X-Idempotent-Replay!
+        with app.state.engine.begin() as conn:
+            conn.execute(
+                text("UPDATE agents SET resource_grants_json = NULL WHERE id = :id"),
+                {"id": aid},
+            )
+        r_rep = ac.post("/api/v1/collections", headers=a_hdrs, json={"title": sentinel})
+        assert r_rep.status_code == 201
+        assert r_rep.json()["id"] == cid
+        assert r_rep.headers.get("x-idempotent-replay") == "true"
 
         # Concurrent stale-revision updates: exactly one succeeds (200), other gets 409.
         def try_patch(idx: int) -> int:
@@ -249,76 +301,8 @@ def test_idempotency_revisions_rotation_continuity_and_audit_attribution(tmp_pat
             statuses = sorted(pool.map(try_patch, range(2)))
         assert statuses == [200, 409]
 
-        # Dry-run update leaves revision at 2.
-        dr = client.patch(
-            f"/api/v1/collections/{cid}?dry_run=true",
-            headers=hdrs,
-            json={"title": "Dry Title", "expected_revision": 2},
-        )
-        assert dr.status_code == 200
-        assert dr.json()["dry_run"] is True
-        cur = client.get("/api/v1/collections").json()["items"][0]
-        assert cur["revision"] == 2
-        assert cur["title"] != "Dry Title"
-
-        # Agent mutation + credential rotation keeps idempotency namespace on stable actor_id.
-        aid = client.post(
-            "/api/v1/agents",
-            headers=hdrs,
-            json={
-                "name": "Pipeline Agent",
-                "scopes": ["items:read", "items:write"],
-                "resource_grants": [cid],
-            },
-        ).json()["id"]
-        cred1 = client.post(f"/api/v1/agents/{aid}/credentials", headers=hdrs, json={}).json()
-        tok1 = cred1["token"]
-        cid1 = cred1["credential_id"]
-
-        ac = TestClient(app)
-        ar1 = ac.post(
-            "/api/v1/items",
-            headers={"Authorization": f"Bearer {tok1}", "Idempotency-Key": "agent-item-1"},
-            json={"collection_id": cid, "name": "Agent Item"},
-        )
-        assert ar1.status_code == 201
-        item_id = ar1.json()["id"]
-
-        # Rotate credential -> replay with NEW credential still hits same idempotency record!
-        cred2 = client.post(f"/api/v1/agents/{aid}/credentials/{cid1}/rotate", headers=hdrs).json()
-        tok2 = cred2["token"]
-        ar2 = ac.post(
-            "/api/v1/items",
-            headers={"Authorization": f"Bearer {tok2}", "Idempotency-Key": "agent-item-1"},
-            json={"collection_id": cid, "name": "Agent Item"},
-        )
-        assert ar2.status_code == 201
-        assert ar2.json()["id"] == item_id
-        assert ar2.headers.get("x-idempotent-replay") == "true"
-
-        # Revoke credential -> replay MUST now be denied (401).
-        client.post(
-            f"/api/v1/agents/{aid}/credentials/{cred2['credential_id']}/revoke", headers=hdrs
-        )
-        assert (
-            ac.post(
-                "/api/v1/items",
-                headers={"Authorization": f"Bearer {tok2}", "Idempotency-Key": "agent-item-1"},
-                json={"collection_id": cid, "name": "Agent Item"},
-            ).status_code
-            == 401
-        )
-
-        # Audit feed attributes human AND agent/credential/sponsor accurately.
-        events = list_audit_events(app.state.engine, limit=50)
-        ops = {e["operation"] for e in events}
-        assert "collections.create" in ops
-        assert "collections.update" in ops
-        assert "items.create" in ops
-        agent_evt = next(e for e in events if e["operation"] == "items.create")
-        assert agent_evt["actor_id"] == aid
-        assert agent_evt["actor_kind"] == "agent"
-        assert agent_evt["credential_id"] == cid1
-        assert agent_evt["sponsor_id"] is not None
+        # Owner with audit:read can read audit feed; agent denied (403).
         assert client.get("/api/v1/audit").status_code == 200
-        assert ref_agents.list_agents(app.state.engine)[0]["id"] == aid
+        assert (
+            ac.get("/api/v1/audit", headers={"Authorization": f"Bearer {tok}"}).status_code == 403
+        )

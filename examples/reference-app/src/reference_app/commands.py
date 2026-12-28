@@ -41,6 +41,14 @@ class CreateCollectionCmd:
     def target_resource_id(self) -> str | None:
         return None
 
+    def authorize(self, ctx: CommandContext) -> None:
+        if ctx.actor.resource_grants is not None:
+            raise AppError(
+                403,
+                ErrorCode.FORBIDDEN,
+                "Resource-scoped actors cannot create new collections.",
+            )
+
     def fingerprint_payload(self) -> dict[str, Any]:
         return {"title": self.title}
 
@@ -49,12 +57,6 @@ class CreateCollectionCmd:
         return None
 
     def execute(self, ctx: CommandContext) -> CommandResult:
-        if ctx.actor.resource_grants is not None:
-            raise AppError(
-                403,
-                ErrorCode.FORBIDDEN,
-                "Resource-scoped actors cannot create new collections.",
-            )
         cid = str(uuid.uuid4())
         ctx.conn.execute(
             text("INSERT INTO collections (id, title, revision) VALUES (:id, :title, 1)"),
@@ -68,14 +70,14 @@ class CreateCollectionCmd:
             .mappings()
             .one()
         )
-        payload = dict(row)
         return CommandResult(
             entity_type="collection",
             entity_id=cid,
             revision=int(row["revision"]),
-            payload=payload,
-            audit_summary={"title": self.title},
-            allowed_audit_keys=frozenset({"title"}),
+            resource_id=cid,
+            payload=dict(row),
+            audit_summary={"fields": ["title"]},
+            allowed_audit_keys=frozenset({"fields"}),
         )
 
 
@@ -90,6 +92,9 @@ class UpdateCollectionCmd:
 
     def target_resource_id(self) -> str | None:
         return self.collection_id
+
+    def authorize(self, ctx: CommandContext) -> None:
+        del ctx
 
     def fingerprint_payload(self) -> dict[str, Any]:
         return {"collection_id": self.collection_id, "title": self.title}
@@ -122,9 +127,10 @@ class UpdateCollectionCmd:
             entity_type="collection",
             entity_id=self.collection_id,
             revision=int(row["revision"]),
+            resource_id=self.collection_id,
             payload=dict(row),
-            audit_summary={"title": self.title.strip()},
-            allowed_audit_keys=frozenset({"title"}),
+            audit_summary={"fields": ["title"]},
+            allowed_audit_keys=frozenset({"fields"}),
         )
 
 
@@ -140,6 +146,9 @@ class CreateItemCmd:
 
     def target_resource_id(self) -> str | None:
         return self.collection_id
+
+    def authorize(self, ctx: CommandContext) -> None:
+        del ctx
 
     def fingerprint_payload(self) -> dict[str, Any]:
         return {"collection_id": self.collection_id, "name": self.name, "note": self.note}
@@ -178,9 +187,10 @@ class CreateItemCmd:
             entity_type="item",
             entity_id=iid,
             revision=int(row["revision"]),
+            resource_id=self.collection_id,
             payload=dict(row),
-            audit_summary={"name": self.name, "collection_id": self.collection_id},
-            allowed_audit_keys=frozenset({"name", "collection_id"}),
+            audit_summary={"collection_id": self.collection_id, "fields": ["name", "note"]},
+            allowed_audit_keys=frozenset({"collection_id", "fields"}),
         )
 
 
@@ -197,6 +207,9 @@ class UpdateItemCmd:
 
     def target_resource_id(self) -> str | None:
         return self.collection_id
+
+    def authorize(self, ctx: CommandContext) -> None:
+        del ctx
 
     def fingerprint_payload(self) -> dict[str, Any]:
         return {
@@ -245,7 +258,8 @@ class UpdateItemCmd:
             entity_type="item",
             entity_id=self.item_id,
             revision=int(row["revision"]),
+            resource_id=self.collection_id,
             payload=dict(row),
-            audit_summary={"name": self.name.strip(), "collection_id": self.collection_id},
-            allowed_audit_keys=frozenset({"name", "collection_id"}),
+            audit_summary={"collection_id": self.collection_id, "fields": ["name", "note"]},
+            allowed_audit_keys=frozenset({"collection_id", "fields"}),
         )

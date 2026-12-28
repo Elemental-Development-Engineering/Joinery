@@ -16,14 +16,19 @@ def upgrade() -> None:
     op.execute(
         """
         CREATE TABLE IF NOT EXISTS idempotency_records (
+            actor_kind TEXT NOT NULL,
             actor_id TEXT NOT NULL,
             operation TEXT NOT NULL,
             key_sha256 TEXT NOT NULL,
             fingerprint TEXT NOT NULL,
+            entity_type TEXT NOT NULL,
+            entity_id TEXT NOT NULL,
+            entity_revision INTEGER,
+            resource_id TEXT,
             result_json TEXT NOT NULL,
             expires_at REAL NOT NULL,
             created_at TEXT NOT NULL DEFAULT (datetime('now')),
-            PRIMARY KEY (actor_id, operation, key_sha256)
+            PRIMARY KEY (actor_kind, actor_id, operation, key_sha256)
         )
         """
     )

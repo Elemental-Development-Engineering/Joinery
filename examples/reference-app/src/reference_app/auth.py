@@ -155,8 +155,8 @@ def create_session(
     return issued
 
 
-def lookup_session(
-    engine: Engine, raw_token: str, *, now: float | None = None
+def lookup_session_on_conn(
+    conn: Any, raw_token: str, *, now: float | None = None
 ) -> SessionInfo | None:
     if not raw_token or len(raw_token) > 256:
         return None
@@ -165,7 +165,7 @@ def lookup_session(
     except UnicodeEncodeError:
         return None
     ts = time.time() if now is None else now
-    with engine.connect() as conn:
+    if True:
         row = (
             conn.execute(
                 text(
@@ -234,3 +234,10 @@ def purge_expired_or_revoked_sessions(
             {"ts": ts, "lim": limit},
         )
         return int(result.rowcount or 0)
+
+
+def lookup_session(
+    engine: Engine, raw_token: str, *, now: float | None = None
+) -> SessionInfo | None:
+    with engine.connect() as conn:
+        return lookup_session_on_conn(conn, raw_token, now=now)

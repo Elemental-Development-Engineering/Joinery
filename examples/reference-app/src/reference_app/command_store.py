@@ -16,6 +16,7 @@ class SqliteIdempotencyStore:
         self,
         conn: Connection,
         *,
+        actor_kind: str,
         actor_id: str,
         operation: str,
         key_sha256: str,
@@ -24,11 +25,13 @@ class SqliteIdempotencyStore:
         row = (
             conn.execute(
                 text(
-                    "SELECT actor_id, operation, key_sha256, fingerprint, result_json, expires_at "
-                    "FROM idempotency_records "
-                    "WHERE actor_id = :aid AND operation = :op AND key_sha256 = :kh"
+                    "SELECT actor_kind, actor_id, operation, key_sha256, fingerprint, "
+                    "entity_type, entity_id, entity_revision, resource_id, "
+                    "result_json, expires_at FROM idempotency_records "
+                    "WHERE actor_kind = :ak AND actor_id = :aid "
+                    "AND operation = :op AND key_sha256 = :kh"
                 ),
-                {"aid": actor_id, "op": operation, "kh": key_sha256},
+                {"ak": actor_kind, "aid": actor_id, "op": operation, "kh": key_sha256},
             )
             .mappings()
             .first()
@@ -36,10 +39,17 @@ class SqliteIdempotencyStore:
         if row is None or float(row["expires_at"]) <= now:
             return None
         return IdempotencyRecord(
+            actor_kind=str(row["actor_kind"]),
             actor_id=str(row["actor_id"]),
             operation=str(row["operation"]),
             key_sha256=str(row["key_sha256"]),
             fingerprint=str(row["fingerprint"]),
+            entity_type=str(row["entity_type"]),
+            entity_id=str(row["entity_id"]),
+            entity_revision=(
+                int(row["entity_revision"]) if row["entity_revision"] is not None else None
+            ),
+            resource_id=str(row["resource_id"]) if row["resource_id"] is not None else None,
             result=dict(json.loads(str(row["result_json"]))),
             expires_at=float(row["expires_at"]),
         )
@@ -48,18 +58,28 @@ class SqliteIdempotencyStore:
         conn.execute(
             text(
                 "INSERT INTO idempotency_records "
-                "(actor_id, operation, key_sha256, fingerprint, result_json, expires_at) "
-                "VALUES (:aid, :op, :kh, :fp, :res, :exp) "
-                "ON CONFLICT(actor_id, operation, key_sha256) DO UPDATE SET "
+                "(actor_kind, actor_id, operation, key_sha256, fingerprint, "
+                "entity_type, entity_id, entity_revision, resource_id, result_json, expires_at) "
+                "VALUES (:ak, :aid, :op, :kh, :fp, :etype, :eid, :erev, :rid, :res, :exp) "
+                "ON CONFLICT(actor_kind, actor_id, operation, key_sha256) DO UPDATE SET "
                 "fingerprint = excluded.fingerprint, "
+                "entity_type = excluded.entity_type, "
+                "entity_id = excluded.entity_id, "
+                "entity_revision = excluded.entity_revision, "
+                "resource_id = excluded.resource_id, "
                 "result_json = excluded.result_json, "
                 "expires_at = excluded.expires_at"
             ),
             {
+                "ak": record.actor_kind,
                 "aid": record.actor_id,
                 "op": record.operation,
                 "kh": record.key_sha256,
                 "fp": record.fingerprint,
+                "etype": record.entity_type,
+                "eid": record.entity_id,
+                "erev": record.entity_revision,
+                "rid": record.resource_id,
                 "res": json.dumps(record.result),
                 "exp": record.expires_at,
             },

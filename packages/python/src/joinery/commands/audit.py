@@ -1,4 +1,4 @@
-"""Allowlisted, redacted append-only application audit events."""
+"""Fail-closed allowlisted, bounded, redacted append-only audit events."""
 
 from __future__ import annotations
 
@@ -11,12 +11,16 @@ from sqlalchemy import Connection
 from joinery.contracts.actor import Actor
 
 __all__ = [
+    "MAX_SUMMARY_KEYS",
+    "MAX_SUMMARY_STRING",
     "AuditEvent",
     "AuditStore",
     "build_audit_event",
     "redact_summary",
 ]
 
+MAX_SUMMARY_KEYS = 16
+MAX_SUMMARY_STRING = 120
 _SECRET_MARKERS = (
     "password",
     "secret",
@@ -56,20 +60,26 @@ def redact_summary(
     *,
     allowed_keys: frozenset[str] | None = None,
 ) -> dict[str, Any]:
-    """Return a sanitized audit summary (allowlist + secret-marker defense)."""
+    """Fail-closed sanitizer: missing allowlist persists nothing."""
+    if not allowed_keys:
+        return {}
     cleaned: dict[str, Any] = {}
     for key, value in summary.items():
-        if allowed_keys is not None and key not in allowed_keys:
+        if key not in allowed_keys or len(cleaned) >= MAX_SUMMARY_KEYS:
             continue
         low = key.lower()
         if any(m in low for m in _SECRET_MARKERS):
             cleaned[key] = "<redacted>"
-        elif isinstance(value, (str, int, float, bool)) or value is None:
+        elif isinstance(value, str):
+            cleaned[key] = value[:MAX_SUMMARY_STRING]
+        elif isinstance(value, (int, float, bool)) or value is None:
             cleaned[key] = value
         elif isinstance(value, list):
             cleaned[key] = [
-                v if isinstance(v, (str, int, float, bool)) or v is None else "<redacted>"
-                for v in value
+                v[:MAX_SUMMARY_STRING]
+                if isinstance(v, str)
+                else (v if isinstance(v, (int, float, bool)) or v is None else "<redacted>")
+                for v in value[:MAX_SUMMARY_KEYS]
             ]
         else:
             cleaned[key] = "<redacted>"

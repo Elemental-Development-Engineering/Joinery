@@ -66,7 +66,7 @@ AUTH_BODY_MAX_BYTES = 8192
 _FORBIDDEN_QUERY_CREDS = frozenset({"token", "access_token", "api_key"})
 
 ROLE_SCOPES: dict[str, frozenset[str]] = {
-    "owner": frozenset({"items:read", "items:write", "agents:read", "agents:manage"}),
+    "owner": frozenset({"items:read", "items:write", "agents:read", "agents:manage", "audit:read"}),
     "viewer": frozenset({"items:read"}),
 }
 KNOWN_AGENT_SCOPES: frozenset[str] = frozenset({"items:read", "items:write"})
@@ -127,8 +127,12 @@ class IssueCredentialBody(BaseModel):
 
 
 def _safe_request_id(request: Request) -> str:
-    del request
-    return uuid.uuid4().hex
+    existing = getattr(request.state, "request_id", None)
+    if isinstance(existing, str):
+        return existing
+    rid = uuid.uuid4().hex
+    request.state.request_id = rid
+    return rid
 
 
 def _env_hosts() -> frozenset[str]:
@@ -757,9 +761,63 @@ def create_app(
         )
         return {"status": "revoked"}
 
-    def _tx_revalidator(request: Request, *, mutation: bool) -> Callable[[Any], Actor]:
-        def _reval(_conn: Any) -> Actor:
-            return _resolve_request_actor(request, mutation=mutation)
+    def _extract_idempotency_key(request: Request) -> str | None:
+        vals = [
+            v.decode("latin-1").strip()
+            for k, v in request.scope["headers"]
+            if k.lower() == b"idempotency-key"
+        ]
+        if len(vals) > 1:
+            raise AppError(
+                400, ErrorCode.VALIDATION_FAILED, "Ambiguous duplicate Idempotency-Key header."
+            )
+        return vals[0] if vals else None
+
+    def _tx_revalidator(request: Request, *, mutation: bool) -> Callable[[Any, float], Actor]:
+        del mutation
+        has_cookie = bool(request.cookies.get(cookies.name))
+        raw_cookie = request.cookies.get(cookies.name)
+        has_bearer, bearer = extract_bearer_token(request.scope["headers"])
+
+        def _reval(conn: Any, tx_now: float) -> Actor:
+            if has_cookie and has_bearer:
+                raise AppError(
+                    401,
+                    ErrorCode.UNAUTHENTICATED,
+                    "Ambiguous authentication: provide either a session cookie or a bearer token.",
+                )
+            if has_bearer:
+                assert bearer is not None
+                found = ref_agents.lookup_credential_on_conn(
+                    conn, bearer, expected_prefix=token_prefix, now=tx_now
+                )
+                if found is None:
+                    raise AppError(401, ErrorCode.UNAUTHENTICATED, "Invalid or expired credential.")
+                return resolve_agent_actor(
+                    agent_id=found.agent_id,
+                    credential_id=found.credential_id,
+                    sponsor_id=found.sponsor_id,
+                    agent_disabled=found.agent_disabled,
+                    sponsor_disabled=found.sponsor_disabled,
+                    sponsor_role=found.sponsor_role,
+                    role_scopes=ROLE_SCOPES,
+                    agent_scopes=found.agent_scopes,
+                    credential_scopes=found.credential_scopes,
+                    agent_resources=found.agent_resources,
+                    sponsor_resources=found.sponsor_resources,
+                )
+            if not raw_cookie:
+                raise AppError(401, ErrorCode.UNAUTHENTICATED, "Authentication required.")
+            info = ref_auth.lookup_session_on_conn(conn, raw_cookie, now=tx_now)
+            if info is None:
+                raise AppError(401, ErrorCode.UNAUTHENTICATED, "Invalid or expired session.")
+            return resolve_human_actor(
+                user_id=info.user.id,
+                role=info.user.role,
+                disabled=info.user.disabled,
+                role_scopes=ROLE_SCOPES,
+                resource_grants=info.user.resource_grants,
+            )
 
         return _reval
 
@@ -770,15 +828,29 @@ def create_app(
         body = dict(outcome.result)
         if outcome.dry_run:
             return JSONResponse(
-                status_code=200, content={"dry_run": True, "preview": body}, headers=hdrs
+                status_code=200,
+                content={
+                    "dry_run": True,
+                    "review_required": outcome.review_required,
+                    "preview": body,
+                },
+                headers=hdrs,
             )
         return JSONResponse(status_code=status_code, content=body, headers=hdrs)
+
+    def require_audit_read(request: Request) -> Actor:
+        actor = _resolve_request_actor(request, mutation=False)
+        require_human_actor(actor)
+        require_scopes(actor, ("audit:read",))
+        if actor.resource_grants is not None:
+            raise AppError(403, ErrorCode.FORBIDDEN, "Audit history requires unrestricted access.")
+        return actor
 
     @app.get("/api/v1/audit")
     def get_audit(
         limit: int = 50,
         offset: int = 0,
-        actor: Actor = Depends(require_agents_read),
+        actor: Actor = Depends(require_audit_read),
     ) -> dict[str, Any]:
         del actor
         return {"items": ref_cmd_store.list_audit_events(engine, limit=limit, offset=offset)}
@@ -817,7 +889,7 @@ def create_app(
             actor_revalidator=_tx_revalidator(request, mutation=True),
             request_id=_safe_request_id(request),
             options=MutationOptions(
-                idempotency_key=request.headers.get("idempotency-key"),
+                idempotency_key=_extract_idempotency_key(request),
                 dry_run=dry_run,
             ),
         )
@@ -837,7 +909,7 @@ def create_app(
             actor_revalidator=_tx_revalidator(request, mutation=True),
             request_id=_safe_request_id(request),
             options=MutationOptions(
-                idempotency_key=request.headers.get("idempotency-key"),
+                idempotency_key=_extract_idempotency_key(request),
                 expected_revision=body.expected_revision,
                 dry_run=dry_run,
             ),
@@ -878,7 +950,7 @@ def create_app(
             actor_revalidator=_tx_revalidator(request, mutation=True),
             request_id=_safe_request_id(request),
             options=MutationOptions(
-                idempotency_key=request.headers.get("idempotency-key"),
+                idempotency_key=_extract_idempotency_key(request),
                 dry_run=dry_run,
             ),
         )
@@ -903,7 +975,7 @@ def create_app(
             actor_revalidator=_tx_revalidator(request, mutation=True),
             request_id=_safe_request_id(request),
             options=MutationOptions(
-                idempotency_key=request.headers.get("idempotency-key"),
+                idempotency_key=_extract_idempotency_key(request),
                 expected_revision=body.expected_revision,
                 dry_run=dry_run,
             ),

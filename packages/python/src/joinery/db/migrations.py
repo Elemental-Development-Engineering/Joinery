@@ -16,12 +16,16 @@ import time
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from alembic import command
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from sqlalchemy import URL, Engine
+
+if TYPE_CHECKING:
+    from joinery.lock import InstanceLock
 
 from joinery.db.engine import make_private_dirs
 from joinery.db.maintenance import (
@@ -265,6 +269,7 @@ def upgrade_database(
     script_location: Path,
     *,
     data_dir: Path,
+    instance_lock: InstanceLock,
     snapshot_dir: Path | None = None,
     target: str = "head",
 ) -> MigrationResult:
@@ -274,6 +279,16 @@ def upgrade_database(
     - Creates and verifies a private online SQLite snapshot before upgrading a non-empty DB.
     - Preserves the snapshot on failure so the operator can restore cleanly.
     """
+    from joinery.lock import InstanceLockError
+
+    if not instance_lock.held:
+        raise InstanceLockError(
+            f"upgrade_database requires an actively held InstanceLock for {data_dir}"
+        )
+    if instance_lock.data_dir.resolve() != data_dir.resolve():
+        raise InstanceLockError(
+            f"Held InstanceLock ({instance_lock.data_dir}) does not match data_dir ({data_dir})"
+        )
     assert_no_pending_maintenance(data_dir)
     status = schema_status(engine, script_location)
     if status.state in (
@@ -319,6 +334,11 @@ def upgrade_database(
 
     new_revs = current_revisions(engine)
     verify_database_file(db_path)
+    if target == "head" and new_revs != status.heads:
+        raise MigrationError(
+            f"Post-migration revision mismatch: expected {status.heads}, got {new_revs}; "
+            "maintenance record retained for inspection"
+        )
     clear_maintenance_record(data_dir)
     return MigrationResult(
         previous_revisions=status.current,

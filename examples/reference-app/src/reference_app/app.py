@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import os
 import secrets
-import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,18 +12,20 @@ from typing import Any
 from fastapi import Depends, FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from joinery.contracts.actor import Actor, ActorKind
-from joinery.db.engine import WRITE_OPTIONS, create_db_engine
-from joinery.db.migrations import apply_migrations, schema_status
+from joinery.db.engine import create_db_engine
+from joinery.db.migrations import SchemaState, schema_status, upgrade_database
 from joinery.db.readiness import ReadinessReport, check_database_ready, check_storage_writable
 from joinery.errors import AppError, ErrorCode, error_body
 from joinery.lock import InstanceLock
 from joinery.storage import preflight_data_dir
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import text
 
-from .db import MIGRATIONS
+from . import commands
 
-STATIC_INDEX = Path(__file__).resolve().parent.parent.parent / "static" / "index.html"
+_SRC_ROOT = Path(__file__).resolve().parent.parent
+APP_ROOT = _SRC_ROOT if (_SRC_ROOT / "migrations").is_dir() else _SRC_ROOT.parent
+STATIC_INDEX = Path(os.environ.get("JOINERY_STATIC_DIR", str(APP_ROOT / "static"))) / "index.html"
+MIGRATIONS_DIR = Path(os.environ.get("JOINERY_MIGRATIONS_DIR", str(APP_ROOT / "migrations")))
 
 
 class CreateCollectionBody(BaseModel):
@@ -38,29 +40,41 @@ class CreateItemBody(BaseModel):
     note: str = Field(default="", max_length=2000)
 
 
+def _safe_bearer_match(presented: str, expected: str) -> bool:
+    try:
+        return secrets.compare_digest(presented.encode("utf-8"), expected.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
+
+
 def create_app(
-    data_dir: Path,
+    data_dir: Path | None = None,
     *,
     api_token: str | None = None,
     acquire_lock: bool = True,
+    migrations_dir: Path | None = None,
 ) -> FastAPI:
     """Build a reference app instance bound to ``data_dir``.
 
     All ``/api/v1/*`` routes fail closed (401 ``UNAUTHENTICATED``) unless the
-    caller presents a matching Bearer token configured via ``api_token``.
-    No development bypass enables anonymous access.
+    caller presents a matching Bearer token configured via ``api_token`` or
+    ``JOINERY_REF_TOKEN``.
     """
-    preflight_data_dir(data_dir)
-    db_path = data_dir / "db" / "reference.sqlite3"
+    resolved_dir = data_dir or Path(os.environ.get("JOINERY_DATA_DIR", "/data"))
+    resolved_token = api_token if api_token is not None else os.environ.get("JOINERY_REF_TOKEN")
+    resolved_migrations = migrations_dir or MIGRATIONS_DIR
+
+    preflight_data_dir(resolved_dir)
+    db_path = resolved_dir / "db" / "reference.sqlite3"
     engine = create_db_engine(db_path)
-    lock = InstanceLock(data_dir, holder="reference-app")
+    lock = InstanceLock(resolved_dir, holder="reference-app")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if acquire_lock:
             lock.acquire()
         try:
-            apply_migrations(engine, MIGRATIONS)
+            upgrade_database(engine, db_path, resolved_migrations)
             yield
         finally:
             engine.dispose()
@@ -69,7 +83,7 @@ def create_app(
 
     app = FastAPI(title="Joinery Reference App", version="0.1.0.dev0", lifespan=lifespan)
     app.state.engine = engine
-    app.state.data_dir = data_dir
+    app.state.data_dir = resolved_dir
     app.state.lock = lock
 
     @app.exception_handler(AppError)
@@ -87,12 +101,14 @@ def create_app(
         )
 
     def require_actor(authorization: str | None = Header(default=None)) -> Actor:
-        if not api_token:
+        if not resolved_token:
             raise AppError(401, ErrorCode.UNAUTHENTICATED, "Authentication required.")
-        if not authorization or not authorization.startswith("Bearer "):
+        if not authorization:
             raise AppError(401, ErrorCode.UNAUTHENTICATED, "Missing bearer token.")
-        presented = authorization.removeprefix("Bearer ").strip()
-        if not secrets.compare_digest(presented, api_token):
+        parts = authorization.split(" ")
+        if len(parts) != 2 or parts[0] != "Bearer" or not parts[1]:
+            raise AppError(401, ErrorCode.UNAUTHENTICATED, "Malformed authorization header.")
+        if not _safe_bearer_match(parts[1], resolved_token):
             raise AppError(401, ErrorCode.UNAUTHENTICATED, "Invalid bearer token.")
         return Actor(
             id="ref-actor",
@@ -107,14 +123,20 @@ def create_app(
     @app.get("/readyz")
     def readyz() -> JSONResponse:
         db_ok = check_database_ready(engine)
-        storage_ok = check_storage_writable(data_dir / "locks")
-        st = schema_status(engine, MIGRATIONS)
+        storage_ok = check_storage_writable(resolved_dir / "locks")
+        try:
+            st = schema_status(engine, resolved_migrations)
+            schema_ok = st.state == SchemaState.UP_TO_DATE
+            schema_label = "ok" if schema_ok else st.state.value
+        except Exception:
+            schema_ok = False
+            schema_label = "error"
         report = ReadinessReport(
-            ready=db_ok and storage_ok and st.up_to_date,
+            ready=db_ok and storage_ok and schema_ok,
             checks={
                 "database": "ok" if db_ok else "fail",
                 "storage": "ok" if storage_ok else "fail",
-                "schema": "ok" if st.up_to_date else "not_ready",
+                "schema": schema_label,
             },
         )
         return JSONResponse(status_code=200 if report.ready else 503, content=report.as_dict())
@@ -126,11 +148,7 @@ def create_app(
     @app.get("/api/v1/collections")
     def list_collections(actor: Actor = Depends(require_actor)) -> dict[str, Any]:
         del actor
-        with engine.connect() as conn:
-            rows = conn.execute(
-                text("SELECT id, title, created_at FROM collections ORDER BY created_at, id")
-            ).mappings()
-            return {"items": [dict(r) for r in rows]}
+        return {"items": commands.list_collections(engine)}
 
     @app.post("/api/v1/collections", status_code=201)
     def create_collection(
@@ -138,34 +156,14 @@ def create_app(
         actor: Actor = Depends(require_actor),
     ) -> dict[str, Any]:
         del actor
-        cid = str(uuid.uuid4())
-        with engine.connect().execution_options(**WRITE_OPTIONS) as conn:
-            with conn.begin():
-                conn.execute(
-                    text("INSERT INTO collections (id, title) VALUES (:id, :title)"),
-                    {"id": cid, "title": body.title},
-                )
-            row = (
-                conn.execute(
-                    text("SELECT id, title, created_at FROM collections WHERE id = :id"),
-                    {"id": cid},
-                )
-                .mappings()
-                .one()
-            )
-            return dict(row)
+        return commands.create_collection(
+            engine, commands.CreateCollectionCommand(title=body.title)
+        )
 
     @app.get("/api/v1/items")
     def list_items(actor: Actor = Depends(require_actor)) -> dict[str, Any]:
         del actor
-        with engine.connect() as conn:
-            rows = conn.execute(
-                text(
-                    "SELECT id, collection_id, name, note, created_at "
-                    "FROM items ORDER BY created_at, id"
-                )
-            ).mappings()
-            return {"items": [dict(r) for r in rows]}
+        return {"items": commands.list_items(engine)}
 
     @app.post("/api/v1/items", status_code=201)
     def create_item(
@@ -173,32 +171,13 @@ def create_app(
         actor: Actor = Depends(require_actor),
     ) -> dict[str, Any]:
         del actor
-        iid = str(uuid.uuid4())
-        with engine.connect().execution_options(**WRITE_OPTIONS) as conn:
-            with conn.begin():
-                exists = conn.execute(
-                    text("SELECT 1 FROM collections WHERE id = :id"),
-                    {"id": body.collection_id},
-                ).first()
-                if exists is None:
-                    raise AppError(404, ErrorCode.NOT_FOUND, "Collection not found.")
-                conn.execute(
-                    text(
-                        "INSERT INTO items (id, collection_id, name, note) "
-                        "VALUES (:id, :cid, :name, :note)"
-                    ),
-                    {"id": iid, "cid": body.collection_id, "name": body.name, "note": body.note},
-                )
-            row = (
-                conn.execute(
-                    text(
-                        "SELECT id, collection_id, name, note, created_at FROM items WHERE id = :id"
-                    ),
-                    {"id": iid},
-                )
-                .mappings()
-                .one()
-            )
-            return dict(row)
+        return commands.create_item(
+            engine,
+            commands.CreateItemCommand(
+                collection_id=body.collection_id,
+                name=body.name,
+                note=body.note,
+            ),
+        )
 
     return app

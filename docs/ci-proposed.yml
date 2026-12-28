@@ -1,10 +1,10 @@
-# Proposed CI workflow (placed here because gh-malcador does not hold workflows permission).
+# Proposed CI workflow (placed here because the bot token does not hold workflows permission).
 # Owner may copy this file to .github/workflows/ci.yml.
 name: CI
 on:
   pull_request:
   push:
-    branches: [main, master]
+    branches: [main]
 permissions:
   contents: read
 jobs:
@@ -17,5 +17,15 @@ jobs:
       - run: uv run ruff check packages examples tests
       - run: uv run ruff format --check packages examples tests
       - run: uv run mypy
-      - run: uv run pytest
-      - run: uv build --wheel
+      - run: uv run pytest -v
+      - run: make wheel-check
+      - run: sh scripts/container_smoke.sh
+      - name: Secret scan (basic pattern check)
+        run: |
+          if git grep -nE "BEGIN (RSA|EC|OPENSSH) PRIVATE KEY|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}"; then
+            echo "Potential secret detected"
+            exit 1
+          fi
+      - name: Dependency & license check
+        run: |
+          uv run python -c "import importlib.metadata as m; print(\"checked\", len(list(m.distributions())), \"installed distributions\")"

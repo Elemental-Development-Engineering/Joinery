@@ -1,6 +1,12 @@
 """Durable atomic file publication and safe bounded reads.
 
 Adapted from Elemental-Development-Engineering/Slipcase (MIT License, b903a064e1e2).
+
+Trusted-directory assumptions:
+- Callers pass directories on a local POSIX filesystem supporting ``O_NOFOLLOW``,
+  ``fsync``, and atomic ``os.replace``.
+- Runtime data and lock directories are private (0700) and owned by the single
+  non-root application user.
 """
 
 from __future__ import annotations
@@ -9,7 +15,7 @@ import os
 import secrets
 import stat
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import BinaryIO
 
@@ -20,6 +26,7 @@ __all__ = [
     "atomic_symlink_replace",
     "atomic_write_bytes",
     "fsync_dir",
+    "probe_dir_writable",
     "publish_file",
     "read_small_file",
     "sibling_temp",
@@ -82,3 +89,33 @@ def atomic_symlink_replace(link_path: Path, target: str, *, fsync_parent: bool =
         publish_file(temp, link_path, fsync_parent=fsync_parent)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def probe_dir_writable(directory: Path) -> None:
+    """Verify ``directory`` is a real writable directory using an exclusive temp file.
+
+    Refuses symlinks at ``directory`` and removes the unique temp probe file even on failure.
+    """
+    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    probe_name = f".joinery-probe-{os.getpid()}-{secrets.token_hex(12)}.tmp"
+    file_fd: int | None = None
+    created = False
+    try:
+        file_fd = os.open(
+            probe_name,
+            PRIVATE_CREATE,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        created = True
+        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+            raise OSError(f"probe file is not a regular file in {directory}")
+        os.write(file_fd, b"ok")
+        os.fsync(file_fd)
+    finally:
+        if file_fd is not None:
+            os.close(file_fd)
+        if created:
+            with suppress(FileNotFoundError):
+                os.unlink(probe_name, dir_fd=dir_fd)
+        os.close(dir_fd)

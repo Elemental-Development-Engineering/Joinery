@@ -11,6 +11,7 @@ from pathlib import Path
 
 from joinery.db.engine import make_private_dirs
 from joinery.errors import AppError, ErrorCode
+from joinery.fs import probe_dir_writable
 
 __all__ = [
     "DataDirError",
@@ -26,14 +27,19 @@ class DataDirError(RuntimeError):
 
 
 def preflight_data_dir(data_dir: Path, *, min_subdirs: tuple[str, ...] = ("db", "locks")) -> None:
-    """Create required private subdirectories and verify writeability."""
+    """Create required private subdirectories and verify writeability via exclusive probe."""
     try:
+        if data_dir.is_symlink():
+            raise DataDirError(f"Data directory must not be a symlink: {data_dir}")
         make_private_dirs(data_dir)
         for sub in min_subdirs:
-            make_private_dirs(data_dir / sub)
-        probe = data_dir / "locks" / ".write-probe"
-        probe.write_bytes(b"ok")
-        probe.unlink(missing_ok=True)
+            sub_path = data_dir / sub
+            if sub_path.is_symlink():
+                raise DataDirError(f"Subdirectory must not be a symlink: {sub_path}")
+            make_private_dirs(sub_path)
+            probe_dir_writable(sub_path)
+    except DataDirError:
+        raise
     except OSError as exc:
         raise DataDirError(f"Data directory {data_dir} is not writable: {exc}") from exc
 

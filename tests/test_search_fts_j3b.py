@@ -160,7 +160,8 @@ def test_search_authz_proposals_dry_run_rebuild_and_sponsor_revocation(
                     "VALUES ('item', 'orphan', 'orphan', 'OrphanDoc', 'ghost')"
                 )
             )
-        assert owner.get("/api/v1/search?q=OrphanDoc").json()["items"] != []
+        # Canonical join hides orphaned FTS rows even before rebuild!
+        assert owner.get("/api/v1/search?q=OrphanDoc").json()["items"] == []
         reb = owner.post("/api/v1/search/rebuild", headers=o_hdrs)
         assert reb.status_code == 200
         assert reb.json()["total"] == 4

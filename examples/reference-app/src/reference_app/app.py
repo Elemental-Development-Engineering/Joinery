@@ -76,6 +76,7 @@ ROLE_SCOPES: dict[str, frozenset[str]] = {
             "agents:manage",
             "audit:read",
             "proposals:review",
+            "search:maintain",
         }
     ),
     "viewer": frozenset({"items:read"}),
@@ -898,6 +899,7 @@ def create_app(
             (
                 "audit:read",
                 "proposals:review",
+                "search:maintain",
             ),
         )
         if actor.resource_grants is not None:
@@ -920,17 +922,37 @@ def create_app(
         offset: int = 0,
         actor: Actor = Depends(require_read_actor),
     ) -> dict[str, Any]:
-        handler = app_registry.get("search.query").query_handler
-        assert handler is not None
-        res: dict[str, Any] = handler(
-            engine, actor, q=q, entity_type=entity_type, limit=limit, offset=offset
-        )
+        spec = app_registry.get("search.query")
+        try:
+            validated = spec.input_model.model_validate(
+                {"q": q, "entity_type": entity_type, "limit": limit, "offset": offset}
+            )
+        except Exception as exc:
+            raise AppError(422, ErrorCode.VALIDATION_FAILED, "Invalid search parameters.") from exc
+        assert spec.query_handler is not None
+        res: dict[str, Any] = spec.query_handler(engine, actor, **validated.model_dump())
         return res
 
+    def require_search_maintain(request: Request) -> Actor:
+        actor = _resolve_request_actor(request, mutation=True)
+        require_human_actor(actor)
+        require_scopes(actor, ("search:maintain",))
+        if actor.resource_grants is not None:
+            raise AppError(403, ErrorCode.FORBIDDEN, "Search rebuild requires unrestricted access.")
+        return actor
+
     @app.post("/api/v1/search/rebuild")
-    def rebuild_search(actor: Actor = Depends(require_agents_manage)) -> dict[str, int]:
-        del actor
-        return ref_search.rebuild_search_index(engine)
+    def rebuild_search(
+        request: Request,
+        actor: Actor = Depends(require_search_maintain),
+    ) -> dict[str, int]:
+        return ref_search.rebuild_search_index(
+            engine,
+            actor=actor,
+            audit_store=ref_cmd_store.SqliteAuditStore(),
+            request_id=_safe_request_id(request),
+            now=clock(),
+        )
 
     @app.get("/api/v1/audit")
     def get_audit(
@@ -1128,7 +1150,13 @@ def create_app(
         actor: Actor = Depends(require_mutation_actor),
     ) -> dict[str, Any]:
         require_human_actor(actor)
-        require_scopes(actor, ("proposals:review",))
+        require_scopes(
+            actor,
+            (
+                "proposals:review",
+                "search:maintain",
+            ),
+        )
         handler = app_registry.get("proposals.approve").lifecycle_handler
         assert handler is not None
         res: dict[str, Any] = handler(
@@ -1149,7 +1177,13 @@ def create_app(
         actor: Actor = Depends(require_mutation_actor),
     ) -> dict[str, Any]:
         require_human_actor(actor)
-        require_scopes(actor, ("proposals:review",))
+        require_scopes(
+            actor,
+            (
+                "proposals:review",
+                "search:maintain",
+            ),
+        )
         return proposal_service.reject(
             proposal_id,
             reviewer_revalidator=_tx_revalidator(request, mutation=True),

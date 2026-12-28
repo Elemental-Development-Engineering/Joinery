@@ -23,6 +23,7 @@ docker volume create "$VOL" >/dev/null
 docker run -d --name "$C1" \
   -p "127.0.0.1:${PORT}:8080" \
   -v "${VOL}:/data" \
+  -e "JOINERY_ALLOW_INSECURE_HTTP=true" \
   "$IMAGE" >/dev/null
 
 for i in $(seq 1 30); do

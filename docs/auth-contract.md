@@ -1,10 +1,24 @@
 # Joinery J2-A Authentication & Setup Contract
 
 - **First-run claim:** While `users` is empty, startup issues a single-use expiring Crockford base32 code (`XXXX-XXXX-XXXX`, SHA-256 stored in memory, plain code written to `<data_dir>/locks/setup-code.txt` mode `0600`).
+  - Restarting an **unclaimed** instance issues a fresh setup code and overwrites the handoff file.
+  - Restarting a **claimed** instance removes any stale `setup-code.txt`.
   - `GET /api/v1/setup` returns `{"setup_required": bool}` (never discloses the code).
-  - `POST /api/v1/setup` requires matching `Origin`, checks rate limit, verifies setup code in constant time, enforces username/display-name/password policy (12–256 chars), atomically claims owner (`BEGIN IMMEDIATE`), discards and unlinks the setup code file, and sets an `HttpOnly` session cookie.
-- **Passwords:** Argon2id PHC strings via `argon2-cffi` (concurrency-bounded). Unknown/disabled accounts burn `dummy_verify()` and return the same generic `401 UNAUTHENTICATED` message.
-- **Sessions & CSRF:** Server-side CSPRNG session token stored as SHA-256 hash; fresh session issued on every login (previous session cookie revoked to prevent fixation). `POST` mutations require matching `Origin` and `X-CSRF-Token` header (`403 CSRF_FAILED`).
-- **Host/Origin/Proxy:** `HostPolicy` enforces allowed `Host` headers (`400 HOST_NOT_ALLOWED`). `X-Forwarded-Host` and `X-Forwarded-Proto` are honored **only** when the peer IP matches `trusted_proxies`.
-- **Rate limiting:** Bounded in-memory `SlidingWindowLimiter` (`MAX_KEYS = 10_000`) returns `429 RATE_LIMITED` with `Retry-After`.
-- **No defaults/external deps:** Zero default passwords, no anonymous admin access, no external identity provider.
+  - `POST /api/v1/setup` requires matching `Origin`, checks global + per-client rate limits, verifies setup code in constant time, enforces username/display-name/password policy (12–256 chars), atomically claims owner (`BEGIN IMMEDIATE`), discards and unlinks `setup-code.txt`, and sets a host-only `HttpOnly` session cookie.
+- **Credential redaction & caching:**
+  - `RequestValidationError` uses `joinery.auth.validation.validation_error_body`, which strips raw `input`, `ctx`, and untrusted exception strings so passwords, setup codes, cookies, CSRF tokens, or extra-field secrets are never echoed.
+  - All `/api/v1/*` responses include `Cache-Control: no-store`.
+- **Passwords:** Argon2id PHC strings via `argon2-cffi` (concurrency-bounded `BoundedSemaphore(4)`). Unknown/disabled accounts burn `dummy_verify()` and return the same generic `401 UNAUTHENTICATED` message.
+- **Sessions, cookies & CSRF:**
+  - Each application configures its own cookie name (reference app: `reference_app_session`).
+  - `secure=True` by default; local HTTP requires explicit `allow_insecure_http=True` (`JOINERY_ALLOW_INSECURE_HTTP=true`). No silent insecure fallback.
+  - Cookies are host-only (`HttpOnly`, `SameSite=lax`, consistent `set_cookie`/`delete_cookie` attributes). **Browser cookies are not isolated by TCP port:** deploy independently trusted app instances on separate hostnames.
+  - Server-side CSPRNG session token stored as SHA-256 hash; fresh session issued on every login (prior cookie revoked to prevent fixation). Bounded cleanup (`purge_expired_or_revoked_sessions`) runs on startup and login.
+  - Mutations require matching `Origin` and `X-CSRF-Token` (`403 CSRF_FAILED`).
+- **Actor resolution & authorization:** `resolve_human_actor()` derives scopes strictly from app-owned role policy (`ROLE_SCOPES`); `require_scopes()` fails closed with `403 INSUFFICIENT_SCOPE`. Requested operations never grant scopes.
+- **Host, Origin & proxy trust (single authoritative boundary):**
+  - Run Uvicorn with `--no-proxy-headers` so forwarded headers are evaluated strictly by Joinery.
+  - Strict parsing rejects duplicate/ambiguous headers, malformed ports, invalid IPv6 literals, userinfo, paths/queries, and unexpected schemes without unhandled 500s.
+  - Direct-access profile: empty `trusted_proxies`; `X-Forwarded-*` ignored.
+  - Reverse-proxy profile: configure exact `trusted_proxies` IPs/CIDRs and ensure the proxy overwrites untrusted incoming `X-Forwarded-Host` and `X-Forwarded-Proto`.
+- **Resource limits:** Authentication request bodies are capped at 8,192 bytes (`413 REQUEST_TOO_LARGE`) before JSON parsing or Argon2 hashing. Global and per-client `SlidingWindowLimiter` bounds prevent unbounded auth load (`429 RATE_LIMITED` + `Retry-After`).

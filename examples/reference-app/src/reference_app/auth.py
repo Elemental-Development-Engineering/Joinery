@@ -207,3 +207,22 @@ def revoke_session(engine: Engine, session_id: str, *, now: float | None = None)
             ),
             {"ts": ts, "sid": session_id},
         )
+
+
+def purge_expired_or_revoked_sessions(
+    engine: Engine, *, now: float | None = None, limit: int = 200
+) -> int:
+    """Delete at most ``limit`` expired or revoked session rows."""
+    ts = time.time() if now is None else now
+    with engine.connect().execution_options(**WRITE_OPTIONS) as conn, conn.begin():
+        result = conn.execute(
+            text(
+                "DELETE FROM user_sessions WHERE id IN ("
+                "  SELECT id FROM user_sessions "
+                "  WHERE revoked_at IS NOT NULL OR expires_at <= :ts "
+                "  LIMIT :lim"
+                ")"
+            ),
+            {"ts": ts, "lim": limit},
+        )
+        return int(result.rowcount or 0)

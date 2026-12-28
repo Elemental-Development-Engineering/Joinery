@@ -1,10 +1,12 @@
-"""Human identity, password hashing, setup codes, sessions, throttling, and host/origin helpers."""
+"""Human identity, actor resolution, redaction, setup codes, sessions, and host policy."""
 
+from joinery.auth.actor import require_scopes, resolve_human_actor
 from joinery.auth.host_origin import (
     HostPolicy,
     effective_host_and_scheme,
     is_trusted_proxy,
     origin_matches,
+    parse_host_header,
 )
 from joinery.auth.passwords import (
     DISPLAY_NAME_MAX,
@@ -37,6 +39,7 @@ from joinery.auth.setup_code import (
     normalize_code,
 )
 from joinery.auth.throttle import MAX_KEYS, SlidingWindowLimiter, rate_limited
+from joinery.auth.validation import sanitize_validation_errors, validation_error_body
 
 __all__ = [
     "CROCKFORD_ALPHABET",
@@ -65,9 +68,14 @@ __all__ = [
     "normalize_code",
     "normalize_username",
     "origin_matches",
+    "parse_host_header",
     "password_errors",
     "rate_limited",
+    "require_scopes",
+    "resolve_human_actor",
+    "sanitize_validation_errors",
     "session_token_matches",
     "username_errors",
+    "validation_error_body",
     "verify_password",
 ]

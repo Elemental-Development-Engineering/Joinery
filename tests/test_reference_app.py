@@ -41,7 +41,12 @@ def _claim(client: TestClient, data_dir: Path) -> str:
 
 
 def test_health_ready_and_unauthenticated_denied(tmp_path: Path) -> None:
-    app = create_app(tmp_path / "data", cookie_config=SessionCookieConfig(secure=False))
+    app = create_app(
+        tmp_path / "data",
+        cookie_config=SessionCookieConfig(
+            name="reference_app_session", secure=False, allow_insecure_http=True
+        ),
+    )
     with TestClient(app) as client:
         assert client.get("/healthz").status_code == 200
         ready = client.get("/readyz")
@@ -65,7 +70,9 @@ def test_readiness_controlled_failures(tmp_path: Path) -> None:
     app = create_app(
         tmp_path / "data",
         migrations_dir=mig,
-        cookie_config=SessionCookieConfig(secure=False),
+        cookie_config=SessionCookieConfig(
+            name="reference_app_session", secure=False, allow_insecure_http=True
+        ),
     )
     with TestClient(app) as client:
         with patch("reference_app.app.check_storage_writable", return_value=False):
@@ -87,7 +94,12 @@ def test_readiness_controlled_failures(tmp_path: Path) -> None:
 
 def test_persistence_across_restart_and_instance_lock(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
-    app1 = create_app(data_dir, cookie_config=SessionCookieConfig(secure=False))
+    app1 = create_app(
+        data_dir,
+        cookie_config=SessionCookieConfig(
+            name="reference_app_session", secure=False, allow_insecure_http=True
+        ),
+    )
     with TestClient(app1) as client1:
         csrf = _claim(client1, data_dir)
         col = client1.post(
@@ -106,14 +118,24 @@ def test_persistence_across_restart_and_instance_lock(tmp_path: Path) -> None:
         assert item.status_code == 201
         iid = item.json()["id"]
 
-        app_dup = create_app(data_dir, cookie_config=SessionCookieConfig(secure=False))
+        app_dup = create_app(
+            data_dir,
+            cookie_config=SessionCookieConfig(
+                name="reference_app_session", secure=False, allow_insecure_http=True
+            ),
+        )
         try:
             with TestClient(app_dup):
                 raise AssertionError("Second instance should have raised InstanceInUse")
         except InstanceInUse:
             pass
 
-    app2 = create_app(data_dir, cookie_config=SessionCookieConfig(secure=False))
+    app2 = create_app(
+        data_dir,
+        cookie_config=SessionCookieConfig(
+            name="reference_app_session", secure=False, allow_insecure_http=True
+        ),
+    )
     with TestClient(app2) as client2:
         assert client2.get("/api/v1/setup").json() == {"setup_required": False}
         r_login = client2.post(

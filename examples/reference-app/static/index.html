@@ -79,11 +79,11 @@
       }
       document.getElementById("setup-btn").addEventListener("click", async () => {
         const res = await fetch("/api/v1/setup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ setup_code: document.getElementById("setup-code").value, username: document.getElementById("setup-user").value, display_name: document.getElementById("setup-name").value, password: document.getElementById("setup-pass").value }) });
-        statusEl.textContent = "Setup -> " + res.status; await refresh();
+        document.getElementById("setup-code").value = ""; document.getElementById("setup-pass").value = ""; statusEl.textContent = "Setup -> " + res.status; await refresh();
       });
       document.getElementById("login-btn").addEventListener("click", async () => {
         const res = await fetch("/api/v1/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: document.getElementById("login-user").value, password: document.getElementById("login-pass").value }) });
-        statusEl.textContent = "Login -> " + res.status; await refresh();
+        document.getElementById("login-pass").value = ""; statusEl.textContent = "Login -> " + res.status; await refresh();
       });
       document.getElementById("logout-btn").addEventListener("click", async () => {
         await fetch("/api/v1/auth/logout", { method: "POST", headers: { "X-CSRF-Token": csrfToken } }); csrfToken = ""; await refresh();

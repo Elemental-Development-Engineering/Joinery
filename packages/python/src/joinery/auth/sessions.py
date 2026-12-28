@@ -17,7 +17,7 @@ __all__ = [
     "session_token_matches",
 ]
 
-SESSION_COOKIE_DEFAULT = "joinery_session"
+SESSION_COOKIE_DEFAULT = "session"
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,11 +29,26 @@ class IssuedSession:
 
 @dataclass(frozen=True, slots=True)
 class SessionCookieConfig:
+    """Host-only session cookie configuration (secure=True by default).
+
+    Each independently trusted app should configure its own ``name`` and hostname,
+    because browser cookies are not isolated by TCP port.
+    """
+
     name: str = SESSION_COOKIE_DEFAULT
     secure: bool = True
+    allow_insecure_http: bool = False
     samesite: Literal["lax", "strict", "none"] = "lax"
     max_age: int = 7 * 24 * 3600
     path: str = "/"
+
+    def __post_init__(self) -> None:
+        if not self.name or any(ch in self.name for ch in (" ", ";", "=", "\r", "\n")):
+            raise ValueError("Invalid session cookie name.")
+        if not self.secure and not self.allow_insecure_http:
+            raise ValueError("Insecure cookies require explicit allow_insecure_http=True opt-in.")
+        if self.samesite == "none" and not self.secure:
+            raise ValueError("SameSite=None requires secure=True.")
 
 
 def hash_session_token(raw_token: str) -> str:

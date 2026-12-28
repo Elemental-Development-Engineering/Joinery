@@ -1,4 +1,4 @@
-"""FastAPI application factory for the Joinery synthetic reference app (J2-A human identity)."""
+"""FastAPI application factory for the Joinery synthetic reference app (J2-A hardened)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from joinery.auth import (
     HostPolicy,
@@ -24,10 +25,13 @@ from joinery.auth import (
     origin_matches,
     password_errors,
     rate_limited,
+    require_scopes,
+    resolve_human_actor,
     username_errors,
+    validation_error_body,
     verify_password,
 )
-from joinery.contracts.actor import Actor, ActorKind
+from joinery.contracts.actor import Actor
 from joinery.db.engine import create_db_engine
 from joinery.db.maintenance import assert_no_pending_maintenance, read_maintenance_record
 from joinery.db.migrations import SchemaState, schema_status, upgrade_database
@@ -44,6 +48,13 @@ _SRC_ROOT = Path(__file__).resolve().parent.parent
 APP_ROOT = _SRC_ROOT if (_SRC_ROOT / "migrations").is_dir() else _SRC_ROOT.parent
 STATIC_INDEX = Path(os.environ.get("JOINERY_STATIC_DIR", str(APP_ROOT / "static"))) / "index.html"
 MIGRATIONS_DIR = Path(os.environ.get("JOINERY_MIGRATIONS_DIR", str(APP_ROOT / "migrations")))
+
+DEFAULT_COOKIE_NAME = "reference_app_session"
+AUTH_BODY_MAX_BYTES = 8192
+ROLE_SCOPES: dict[str, frozenset[str]] = {
+    "owner": frozenset({"items:read", "items:write"}),
+    "viewer": frozenset({"items:read"}),
+}
 
 
 class SetupBody(BaseModel):
@@ -80,6 +91,18 @@ def _env_hosts() -> frozenset[str]:
     return frozenset(base)
 
 
+def _cookie_config_from_env() -> SessionCookieConfig:
+    name = os.environ.get("JOINERY_SESSION_COOKIE_NAME", DEFAULT_COOKIE_NAME)
+    allow_http = os.environ.get("JOINERY_ALLOW_INSECURE_HTTP", "false").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if allow_http:
+        return SessionCookieConfig(name=name, secure=False, allow_insecure_http=True)
+    return SessionCookieConfig(name=name, secure=True, allow_insecure_http=False)
+
+
 def create_app(
     data_dir: Path | None = None,
     *,
@@ -90,27 +113,29 @@ def create_app(
     setup_ttl_seconds: float = 3600.0,
     login_limit: int = 10,
     setup_limit: int = 10,
+    global_auth_limit: int = 60,
     clock: Callable[[], float] = time.time,
     mono_clock: Callable[[], float] = time.monotonic,
 ) -> FastAPI:
-    """Build a reference app instance with J2-A human identity and session authentication."""
+    """Build a reference app instance with J2-A hardened human identity."""
     resolved_dir = data_dir or Path(os.environ.get("JOINERY_DATA_DIR", "/data"))
     resolved_migrations = migrations_dir or MIGRATIONS_DIR
     policy = host_policy or HostPolicy(allowed_hosts=_env_hosts())
-    secure_env = os.environ.get("JOINERY_COOKIE_SECURE", "false").lower() in ("1", "true", "yes")
-    cookies = cookie_config or SessionCookieConfig(secure=secure_env)
+    cookies = cookie_config or _cookie_config_from_env()
 
     preflight_data_dir(resolved_dir)
     db_path = resolved_dir / "db" / "reference.sqlite3"
     engine = create_db_engine(db_path)
     lock = InstanceLock(resolved_dir, holder="reference-app")
+    handoff_path = resolved_dir / "locks" / "setup-code.txt"
     setup_code = SetupCode(
         ttl_seconds=setup_ttl_seconds,
         clock=mono_clock,
-        handoff_path=resolved_dir / "locks" / "setup-code.txt",
+        handoff_path=handoff_path,
     )
     login_limiter = SlidingWindowLimiter(login_limit, 60.0, clock=mono_clock)
     setup_limiter = SlidingWindowLimiter(setup_limit, 60.0, clock=mono_clock)
+    global_limiter = SlidingWindowLimiter(global_auth_limit, 60.0, clock=mono_clock)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -125,8 +150,11 @@ def create_app(
                 data_dir=resolved_dir,
                 instance_lock=lock,
             )
+            ref_auth.purge_expired_or_revoked_sessions(engine, now=clock())
             if not ref_auth.has_any_user(engine):
                 setup_code.issue()
+            else:
+                handoff_path.unlink(missing_ok=True)
             yield
         finally:
             engine.dispose()
@@ -138,18 +166,19 @@ def create_app(
     app.state.data_dir = resolved_dir
     app.state.lock = lock
     app.state.setup_code = setup_code
+    app.state.cookies = cookies
 
-    def _effective_origin(request: Request) -> tuple[str, str]:
+    def _effective_origin(request: Request) -> tuple[str | None, str | None]:
         client_ip = request.client.host if request.client else None
         return effective_host_and_scheme(
-            request.headers,
+            request.scope["headers"],
             client_ip=client_ip,
             default_scheme=request.url.scheme,
             trusted_proxies=policy.trusted_proxies,
         )
 
     @app.middleware("http")
-    async def _host_check(request: Request, call_next: Any) -> Response:
+    async def _security_middleware(request: Request, call_next: Any) -> Response:
         host, _scheme = _effective_origin(request)
         if not policy.host_allowed(host):
             return JSONResponse(
@@ -160,11 +189,40 @@ def create_app(
                     request_id=request.headers.get("x-request-id"),
                 ),
             )
+        if request.url.path in ("/api/v1/setup", "/api/v1/auth/login", "/api/v1/auth/logout"):
+            body = await request.body()
+            if len(body) > AUTH_BODY_MAX_BYTES:
+                return JSONResponse(
+                    status_code=413,
+                    content=error_body(
+                        ErrorCode.REQUEST_TOO_LARGE,
+                        "Authentication request body is too large.",
+                        request_id=request.headers.get("x-request-id"),
+                    ),
+                    headers={"Cache-Control": "no-store"},
+                )
         response: Response = await call_next(request)
+        if request.url.path.startswith("/api/v1/"):
+            response.headers["Cache-Control"] = "no-store"
         return response
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_validation_error(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content=validation_error_body(
+                exc.errors(), request_id=request.headers.get("x-request-id")
+            ),
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.exception_handler(AppError)
     async def _handle_app_error(request: Request, exc: AppError) -> JSONResponse:
+        hdrs = dict(exc.headers)
+        if request.url.path.startswith("/api/v1/"):
+            hdrs["Cache-Control"] = "no-store"
         return JSONResponse(
             status_code=exc.status,
             content=error_body(
@@ -174,12 +232,19 @@ def create_app(
                 hint=exc.hint,
                 request_id=request.headers.get("x-request-id"),
             ),
-            headers=exc.headers,
+            headers=hdrs,
         )
 
     def _require_same_origin(request: Request) -> None:
+        origins = [
+            v.decode("latin-1").strip()
+            for k, v in request.scope["headers"]
+            if k.lower() == b"origin"
+        ]
+        if len(origins) != 1:
+            raise AppError(403, ErrorCode.CSRF_FAILED, "Untrusted or missing Origin header.")
         host, scheme = _effective_origin(request)
-        if not origin_matches(request.headers.get("origin"), host, scheme):
+        if not origin_matches(origins[0], host, scheme):
             raise AppError(403, ErrorCode.CSRF_FAILED, "Untrusted or missing Origin header.")
 
     def _set_session_cookie(response: Response, raw_token: str) -> None:
@@ -194,7 +259,13 @@ def create_app(
         )
 
     def _clear_session_cookie(response: Response) -> None:
-        response.delete_cookie(key=cookies.name, path=cookies.path)
+        response.delete_cookie(
+            key=cookies.name,
+            path=cookies.path,
+            httponly=True,
+            secure=cookies.secure,
+            samesite=cookies.samesite,
+        )
 
     def _require_session(request: Request) -> ref_auth.SessionInfo:
         raw = request.cookies.get(cookies.name)
@@ -205,20 +276,28 @@ def create_app(
             raise AppError(401, ErrorCode.UNAUTHENTICATED, "Invalid or expired session.")
         return info
 
-    def require_actor(request: Request) -> Actor:
+    def _resolve_actor(request: Request) -> tuple[ref_auth.SessionInfo, Actor]:
         info = _require_session(request)
-        return Actor(id=info.user.id, kind=ActorKind.USER, scopes=frozenset({"items:read"}))
+        actor = resolve_human_actor(
+            user_id=info.user.id,
+            role=info.user.role,
+            disabled=info.user.disabled,
+            role_scopes=ROLE_SCOPES,
+        )
+        return info, actor
 
-    def require_csrf_actor(request: Request) -> Actor:
+    def require_read_actor(request: Request) -> Actor:
+        _info, actor = _resolve_actor(request)
+        require_scopes(actor, ("items:read",))
+        return actor
+
+    def require_write_actor(request: Request) -> Actor:
         _require_same_origin(request)
-        info = _require_session(request)
+        info, actor = _resolve_actor(request)
         if not csrf_matches(info.csrf_token, request.headers.get("x-csrf-token")):
             raise AppError(403, ErrorCode.CSRF_FAILED, "Missing or invalid CSRF token.")
-        return Actor(
-            id=info.user.id,
-            kind=ActorKind.USER,
-            scopes=frozenset({"items:read", "items:write"}),
-        )
+        require_scopes(actor, ("items:write",))
+        return actor
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
@@ -264,6 +343,9 @@ def create_app(
     def setup_claim(body: SetupBody, request: Request, response: Response) -> dict[str, Any]:
         _require_same_origin(request)
         client_key = request.client.host if request.client else "unknown"
+        gwait = global_limiter.consume("__global__")
+        if gwait is not None:
+            raise rate_limited(gwait)
         wait = setup_limiter.consume(client_key)
         if wait is not None:
             raise rate_limited(wait)
@@ -297,6 +379,9 @@ def create_app(
     def login(body: LoginBody, request: Request, response: Response) -> dict[str, Any]:
         _require_same_origin(request)
         client_key = request.client.host if request.client else "unknown"
+        gwait = global_limiter.consume("__global__")
+        if gwait is not None:
+            raise rate_limited(gwait)
         wait = login_limiter.consume(client_key)
         if wait is not None:
             raise rate_limited(wait)
@@ -316,6 +401,7 @@ def create_app(
             if old_info is not None:
                 ref_auth.revoke_session(engine, old_info.session_id, now=clock())
 
+        ref_auth.purge_expired_or_revoked_sessions(engine, now=clock())
         issued = ref_auth.create_session(engine, user.id, now=clock())
         _set_session_cookie(response, issued.raw_token)
         return {"user": user.as_dict(), "csrf_token": issued.csrf_token}
@@ -336,14 +422,14 @@ def create_app(
         return {"user": info.user.as_dict(), "csrf_token": info.csrf_token}
 
     @app.get("/api/v1/collections")
-    def list_collections(actor: Actor = Depends(require_actor)) -> dict[str, Any]:
+    def list_collections(actor: Actor = Depends(require_read_actor)) -> dict[str, Any]:
         del actor
         return {"items": commands.list_collections(engine)}
 
     @app.post("/api/v1/collections", status_code=201)
     def create_collection(
         body: CreateCollectionBody,
-        actor: Actor = Depends(require_csrf_actor),
+        actor: Actor = Depends(require_write_actor),
     ) -> dict[str, Any]:
         del actor
         return commands.create_collection(
@@ -351,14 +437,14 @@ def create_app(
         )
 
     @app.get("/api/v1/items")
-    def list_items(actor: Actor = Depends(require_actor)) -> dict[str, Any]:
+    def list_items(actor: Actor = Depends(require_read_actor)) -> dict[str, Any]:
         del actor
         return {"items": commands.list_items(engine)}
 
     @app.post("/api/v1/items", status_code=201)
     def create_item(
         body: CreateItemBody,
-        actor: Actor = Depends(require_csrf_actor),
+        actor: Actor = Depends(require_write_actor),
     ) -> dict[str, Any]:
         del actor
         return commands.create_item(

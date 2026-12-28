@@ -50,7 +50,7 @@ def test_alembic_upgrade_snapshot_and_preserve_rows(tmp_path: Path) -> None:
     engine = create_db_engine(db_path)
     try:
         assert schema_status(engine, mig).state == SchemaState.EMPTY
-        res1 = upgrade_database(engine, db_path, mig)
+        res1 = upgrade_database(engine, db_path, mig, data_dir=db_path.parent.parent)
         assert res1.new_revisions == ("0001_initial",)
         assert res1.snapshot_path is None
         assert schema_status(engine, mig).up_to_date
@@ -73,7 +73,7 @@ def test_alembic_upgrade_snapshot_and_preserve_rows(tmp_path: Path) -> None:
             encoding="utf-8",
         )
         assert schema_status(engine, mig).state == SchemaState.BEHIND
-        res2 = upgrade_database(engine, db_path, mig)
+        res2 = upgrade_database(engine, db_path, mig, data_dir=db_path.parent.parent)
         assert res2.previous_revisions == ("0001_initial",)
         assert res2.new_revisions == ("0002_add_note",)
         assert res2.snapshot_path is not None and res2.snapshot_path.is_file()
@@ -94,7 +94,7 @@ def test_realistic_ddl_dml_failed_upgrade_recovers_via_snapshot(tmp_path: Path) 
     db_path = data_dir / "db" / "app.sqlite3"
     engine = create_db_engine(db_path)
     try:
-        upgrade_database(engine, db_path, mig)
+        upgrade_database(engine, db_path, mig, data_dir=db_path.parent.parent)
         with engine.connect().execution_options(**WRITE_OPTIONS) as conn, conn.begin():
             conn.execute(
                 text("INSERT INTO collections (id, title) VALUES (\x27c1\x27, \x27KeepMe\x27)")
@@ -119,7 +119,7 @@ def test_realistic_ddl_dml_failed_upgrade_recovers_via_snapshot(tmp_path: Path) 
             encoding="utf-8",
         )
         with pytest.raises(MigrationError, match="pre-migration snapshot preserved"):
-            upgrade_database(engine, db_path, mig)
+            upgrade_database(engine, db_path, mig, data_dir=db_path.parent.parent)
 
         snaps = list((db_path.parent / "snapshots").glob("*.sqlite3"))
         assert len(snaps) == 1
@@ -155,7 +155,7 @@ def test_refuses_unversioned_nonempty_future_and_divergent(tmp_path: Path) -> No
             conn.execute(text("INSERT INTO legacy_data (id, val) VALUES (1, \x27precious\x27)"))
         assert schema_status(unv_engine, mig).state == SchemaState.UNVERSIONED_NONEMPTY
         with pytest.raises(UnsupportedRevisionError):
-            upgrade_database(unv_engine, unv_path, mig)
+            upgrade_database(unv_engine, unv_path, mig, data_dir=unv_path.parent.parent)
         with unv_engine.connect() as conn:
             assert conn.execute(text("SELECT val FROM legacy_data WHERE id = 1")).scalar() == (
                 "precious"
@@ -167,12 +167,12 @@ def test_refuses_unversioned_nonempty_future_and_divergent(tmp_path: Path) -> No
     db_path = tmp_path / "db" / "app.sqlite3"
     engine = create_db_engine(db_path)
     try:
-        upgrade_database(engine, db_path, mig)
+        upgrade_database(engine, db_path, mig, data_dir=db_path.parent.parent)
         with engine.connect().execution_options(**WRITE_OPTIONS) as conn, conn.begin():
             conn.execute(text("UPDATE alembic_version SET version_num = \x279999_future\x27"))
         assert schema_status(engine, mig).state == SchemaState.UNSUPPORTED_FUTURE
         with pytest.raises(UnsupportedRevisionError):
-            upgrade_database(engine, db_path, mig)
+            upgrade_database(engine, db_path, mig, data_dir=db_path.parent.parent)
 
         with engine.connect().execution_options(**WRITE_OPTIONS) as conn, conn.begin():
             conn.execute(text("DELETE FROM alembic_version"))
@@ -184,7 +184,7 @@ def test_refuses_unversioned_nonempty_future_and_divergent(tmp_path: Path) -> No
             )
         assert schema_status(engine, mig).state == SchemaState.DIVERGENT
         with pytest.raises(UnsupportedRevisionError):
-            upgrade_database(engine, db_path, mig)
+            upgrade_database(engine, db_path, mig, data_dir=db_path.parent.parent)
 
         # Divergent script directory (two heads) refused.
         (mig / "versions" / "0002_head_a.py").write_text(
@@ -207,7 +207,7 @@ def test_restore_fault_injection_and_safety(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
     db_path = data_dir / "db" / "app.sqlite3"
     engine = create_db_engine(db_path)
-    upgrade_database(engine, db_path, mig)
+    upgrade_database(engine, db_path, mig, data_dir=db_path.parent.parent)
     with engine.connect().execution_options(**WRITE_OPTIONS) as conn, conn.begin():
         conn.execute(
             text("INSERT INTO collections (id, title) VALUES (\x27orig\x27, \x27Original\x27)")

@@ -24,6 +24,12 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import URL, Engine
 
 from joinery.db.engine import make_private_dirs
+from joinery.db.maintenance import (
+    MaintenanceRecord,
+    assert_no_pending_maintenance,
+    clear_maintenance_record,
+    write_maintenance_record,
+)
 from joinery.fs import publish_file, sibling_temp
 
 __all__ = [
@@ -258,6 +264,7 @@ def upgrade_database(
     db_path: Path,
     script_location: Path,
     *,
+    data_dir: Path,
     snapshot_dir: Path | None = None,
     target: str = "head",
 ) -> MigrationResult:
@@ -267,6 +274,7 @@ def upgrade_database(
     - Creates and verifies a private online SQLite snapshot before upgrading a non-empty DB.
     - Preserves the snapshot on failure so the operator can restore cleanly.
     """
+    assert_no_pending_maintenance(data_dir)
     status = schema_status(engine, script_location)
     if status.state in (
         SchemaState.UNVERSIONED_NONEMPTY,
@@ -289,6 +297,16 @@ def upgrade_database(
         dest_dir = snapshot_dir or (db_path.parent / "snapshots")
         snap = snapshot_sqlite_database(db_path, dest_dir)
 
+    write_maintenance_record(
+        data_dir,
+        MaintenanceRecord.new(
+            operation="migrate",
+            target_db=db_path,
+            previous_revisions=status.current,
+            target_revisions=status.heads,
+            snapshot_path=snap,
+        ),
+    )
     cfg = alembic_config(db_path, script_location)
     try:
         command.upgrade(cfg, target)
@@ -300,6 +318,8 @@ def upgrade_database(
         raise MigrationError(f"Migration failed: {exc}") from exc
 
     new_revs = current_revisions(engine)
+    verify_database_file(db_path)
+    clear_maintenance_record(data_dir)
     return MigrationResult(
         previous_revisions=status.current,
         new_revisions=new_revs,
@@ -311,7 +331,7 @@ def restore_snapshot(
     snapshot_path: Path,
     db_path: Path,
     *,
-    data_dir: Path | None = None,
+    data_dir: Path,
     script_location: Path | None = None,
     force: bool = False,
 ) -> RestoreResult:
@@ -325,8 +345,7 @@ def restore_snapshot(
     """
     from joinery.lock import InstanceLock
 
-    lock_root = data_dir or db_path.parent.parent
-    with InstanceLock(lock_root, holder="restore"):
+    with InstanceLock(data_dir, holder="restore"):
         revs = verify_database_file(snapshot_path)
         if script_location is not None:
             known = _known_revisions(script_location)
@@ -386,6 +405,16 @@ def restore_snapshot(
                     os.fsync(phandle.fileno())
                     publish_file(ptmp, pre_restore)
 
+            write_maintenance_record(
+                data_dir,
+                MaintenanceRecord.new(
+                    operation="restore",
+                    target_db=db_path,
+                    previous_revisions=(),
+                    target_revisions=revs,
+                    snapshot_path=pre_restore or snapshot_path,
+                ),
+            )
             try:
                 for sc in sidecars:
                     sc.unlink(missing_ok=True)
@@ -400,4 +429,6 @@ def restore_snapshot(
                         publish_file(rtmp, db_path)
                 raise
 
+        verify_database_file(db_path)
+        clear_maintenance_record(data_dir)
         return RestoreResult(path=db_path, revisions=revs, pre_restore_backup=pre_restore)

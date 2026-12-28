@@ -13,6 +13,7 @@ from fastapi import Depends, FastAPI, Header, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from joinery.contracts.actor import Actor, ActorKind
 from joinery.db.engine import create_db_engine
+from joinery.db.maintenance import assert_no_pending_maintenance, read_maintenance_record
 from joinery.db.migrations import SchemaState, schema_status, upgrade_database
 from joinery.db.readiness import ReadinessReport, check_database_ready, check_storage_writable
 from joinery.errors import AppError, ErrorCode, error_body
@@ -74,7 +75,8 @@ def create_app(
         if acquire_lock:
             lock.acquire()
         try:
-            upgrade_database(engine, db_path, resolved_migrations)
+            assert_no_pending_maintenance(resolved_dir)
+            upgrade_database(engine, db_path, resolved_migrations, data_dir=resolved_dir)
             yield
         finally:
             engine.dispose()
@@ -131,12 +133,19 @@ def create_app(
         except Exception:
             schema_ok = False
             schema_label = "error"
+        try:
+            maint_ok = read_maintenance_record(resolved_dir) is None
+            maint_label = "ok" if maint_ok else "pending"
+        except Exception:
+            maint_ok = False
+            maint_label = "pending"
         report = ReadinessReport(
-            ready=db_ok and storage_ok and schema_ok,
+            ready=db_ok and storage_ok and schema_ok and maint_ok,
             checks={
                 "database": "ok" if db_ok else "fail",
                 "storage": "ok" if storage_ok else "fail",
                 "schema": schema_label,
+                "maintenance": maint_label,
             },
         )
         return JSONResponse(status_code=200 if report.ready else 503, content=report.as_dict())

@@ -7,6 +7,15 @@ from joinery.db.engine import (
     create_db_engine,
     make_private_dirs,
 )
+from joinery.db.maintenance import (
+    MaintenancePendingError,
+    MaintenanceRecord,
+    assert_no_pending_maintenance,
+    clear_maintenance_record,
+    maintenance_record_path,
+    read_maintenance_record,
+    write_maintenance_record,
+)
 from joinery.db.migrations import (
     MigrationError,
     MigrationResult,
@@ -30,6 +39,8 @@ from joinery.db.readiness import ReadinessReport, check_database_ready, check_st
 __all__ = [
     "BEGIN_OPTION",
     "WRITE_OPTIONS",
+    "MaintenancePendingError",
+    "MaintenanceRecord",
     "MigrationError",
     "MigrationResult",
     "ReadinessReport",
@@ -41,15 +52,20 @@ __all__ = [
     "UnsupportedRevisionError",
     "alembic_config",
     "apply_pragmas",
+    "assert_no_pending_maintenance",
     "check_database_ready",
     "check_storage_writable",
+    "clear_maintenance_record",
     "create_db_engine",
     "current_revisions",
     "head_revisions",
+    "maintenance_record_path",
     "make_private_dirs",
+    "read_maintenance_record",
     "restore_snapshot",
     "schema_status",
     "snapshot_sqlite_database",
     "upgrade_database",
     "verify_database_file",
+    "write_maintenance_record",
 ]

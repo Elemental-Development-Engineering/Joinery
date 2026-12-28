@@ -7,10 +7,12 @@ VOL="joinery-ref-smoke-$$"
 C1="joinery-ref-smoke-c1-$$"
 C2="joinery-ref-smoke-c2-$$"
 TOKEN="smoke-token-$$"
+C2_LOG="$(mktemp)"
 
 cleanup() {
   docker rm -f "$C1" "$C2" >/dev/null 2>&1 || true
   docker volume rm "$VOL" >/dev/null 2>&1 || true
+  rm -f "$C2_LOG"
 }
 trap cleanup EXIT
 
@@ -38,13 +40,12 @@ CID="$(curl -sf -X POST "http://127.0.0.1:${PORT}/api/v1/collections" \
   -H "Content-Type: application/json" \
   -d "{\"title\":\"Smoke Collection\"}" | python3 -c "import sys,json; print(json.load(sys.stdin)[\"id\"])")"
 
-# Second container against same volume MUST fail InstanceLock
-if docker run --rm --name "$C2" -v "${VOL}:/data" -e "JOINERY_REF_TOKEN=${TOKEN}" "$IMAGE" >/tmp/c2-out.log 2>&1; then
+# Second container against same volume MUST fail InstanceLock (bounded timeout)
+if timeout 30 docker run --rm --name "$C2" -v "${VOL}:/data" -e "JOINERY_REF_TOKEN=${TOKEN}" "$IMAGE" >"$C2_LOG" 2>&1; then
   echo "ERROR: second container unexpectedly started on locked data volume"
   exit 1
 fi
-grep -qi "InstanceInUse\|already locked" /tmp/c2-out.log
-rm -f /tmp/c2-out.log
+grep -qi "InstanceInUse\|already locked" "$C2_LOG"
 
 # Restart primary container and verify persistence
 docker restart "$C1" >/dev/null

@@ -10,8 +10,11 @@ from joinery.db.engine import (
 from joinery.db.migrations import (
     MigrationError,
     MigrationResult,
+    RestoreResult,
     SchemaState,
     SchemaStatus,
+    SnapshotError,
+    SnapshotResult,
     UnsupportedRevisionError,
     alembic_config,
     current_revisions,
@@ -20,6 +23,7 @@ from joinery.db.migrations import (
     schema_status,
     snapshot_sqlite_database,
     upgrade_database,
+    verify_database_file,
 )
 from joinery.db.readiness import ReadinessReport, check_database_ready, check_storage_writable
 
@@ -29,8 +33,11 @@ __all__ = [
     "MigrationError",
     "MigrationResult",
     "ReadinessReport",
+    "RestoreResult",
     "SchemaState",
     "SchemaStatus",
+    "SnapshotError",
+    "SnapshotResult",
     "UnsupportedRevisionError",
     "alembic_config",
     "apply_pragmas",
@@ -44,4 +51,5 @@ __all__ = [
     "schema_status",
     "snapshot_sqlite_database",
     "upgrade_database",
+    "verify_database_file",
 ]

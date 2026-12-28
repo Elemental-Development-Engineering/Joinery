@@ -50,8 +50,8 @@ ignore = ["S101"]
 [tool.mypy]
 python_version = "3.12"
 strict = true
-packages = ["joinery"]
-mypy_path = "packages/python/src"
+packages = ["joinery", "reference_app"]
+mypy_path = "packages/python/src:examples/reference-app/src"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

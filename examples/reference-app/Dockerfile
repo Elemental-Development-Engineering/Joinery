@@ -10,9 +10,11 @@ RUN groupadd --gid 10001 joinery && \
     chown -R joinery:joinery /data /app
 
 WORKDIR /app
+COPY requirements-web.lock /tmp/requirements-web.lock
 COPY dist/elemental_joinery-*.whl /tmp/
-RUN pip install --no-cache-dir "/tmp/$(ls /tmp | grep elemental_joinery | head -n1)[web]" && \
-    rm -f /tmp/elemental_joinery-*.whl
+RUN pip install --no-cache-dir --no-deps -r /tmp/requirements-web.lock && \
+    pip install --no-cache-dir --no-deps /tmp/elemental_joinery-*.whl && \
+    rm -f /tmp/requirements-web.lock /tmp/elemental_joinery-*.whl
 
 COPY examples/reference-app/migrations /app/migrations
 COPY examples/reference-app/static /app/static

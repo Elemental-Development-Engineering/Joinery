@@ -20,12 +20,12 @@ jobs:
       - run: uv run pytest -v
       - run: make wheel-check
       - run: sh scripts/container_smoke.sh
-      - name: Secret scan (basic pattern check)
+      - name: Secret scan (filenames only; never prints matched values)
         run: |
-          if git grep -nE "BEGIN (RSA|EC|OPENSSH) PRIVATE KEY|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}"; then
-            echo "Potential secret detected"
+          if git grep -lE "BEGIN (RSA|EC|OPENSSH) PRIVATE KEY|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}"; then
+            echo "Potential secret pattern detected in file(s) listed above"
             exit 1
           fi
-      - name: Dependency & license check
+      - name: Lightweight dependency metadata check (full SBOM/license audit in J5)
         run: |
           uv run python -c "import importlib.metadata as m; print(\"checked\", len(list(m.distributions())), \"installed distributions\")"

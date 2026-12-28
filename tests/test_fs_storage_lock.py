@@ -126,3 +126,10 @@ def test_instance_lock_refuses_second_process_and_recovers_after_kill(tmp_path: 
         except Exception:
             time.sleep(0.05)
     raise AssertionError("Failed to reacquire InstanceLock after holder SIGKILL")
+
+
+def test_preflight_tightens_permissive_dir(tmp_path: Path) -> None:
+    data_dir = tmp_path / "perm_data"
+    data_dir.mkdir(mode=0o755)
+    preflight_data_dir(data_dir)
+    assert (data_dir.stat().st_mode & 0o777) == 0o700

@@ -230,12 +230,14 @@ def create_app(
     bearer_limiter = SlidingWindowLimiter(bearer_limit, 60.0, clock=mono_clock)
     global_limiter = SlidingWindowLimiter(global_auth_limit, 60.0, clock=mono_clock)
     proposals_store = ref_proposals.SqliteProposalStore()
+    review_policy = ref_proposals.ReferenceReviewPolicy()
     proposal_service = ProposalService(
         engine,
         store=proposals_store,
         registry=ref_proposals.build_registry(),
         audit_store=ref_cmd_store.SqliteAuditStore(),
         idempotency_store=ref_cmd_store.SqliteIdempotencyStore(),
+        review_policy=review_policy,
         allow_human_self_review=False,
         clock=clock,
     )
@@ -243,6 +245,8 @@ def create_app(
         engine,
         audit_store=ref_cmd_store.SqliteAuditStore(),
         idempotency_store=ref_cmd_store.SqliteIdempotencyStore(),
+        review_policy=review_policy,  # type: ignore[arg-type]
+        proposal_filer=ref_proposals.PipelineProposalFiler(proposals_store),
         clock=clock,
     )
 
@@ -868,6 +872,8 @@ def create_app(
         if outcome.replayed:
             hdrs["X-Idempotent-Replay"] = "true"
         body = dict(outcome.result)
+        if outcome.review_required and not outcome.dry_run:
+            return JSONResponse(status_code=202, content=body, headers=hdrs)
         if outcome.dry_run:
             return JSONResponse(
                 status_code=200,

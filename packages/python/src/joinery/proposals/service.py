@@ -31,6 +31,7 @@ from joinery.proposals.types import (
     ProposalRecord,
     ProposalStatus,
     ProposalStore,
+    ReviewDecision,
     serialize_operations,
 )
 
@@ -71,6 +72,7 @@ class ProposalService:
         registry: OperationRegistry,
         audit_store: AuditStore,
         idempotency_store: IdempotencyStore | None = None,
+        review_policy: Any | None = None,
         search_indexer: SearchIndexer | None = None,
         allow_human_self_review: bool = False,
         clock: Callable[[], float] = time.time,
@@ -80,6 +82,7 @@ class ProposalService:
         self._registry = registry
         self._audit = audit_store
         self._idempotency = idempotency_store
+        self._review_policy = review_policy
         self._search = search_indexer
         self._allow_self_review = allow_human_self_review
         self._clock = clock
@@ -97,7 +100,7 @@ class ProposalService:
     ) -> dict[str, Any]:
         ops_json = serialize_operations(operations)
         clean_rationale = rationale.strip()[:MAX_RATIONALE_LENGTH]
-        # Validate every operation is registered before opening a write tx
+        # Strict schema validation before acquiring the write lock
         built = [(op, self._registry.build(op)) for op in operations]
 
         key_hash: str | None = None
@@ -114,7 +117,6 @@ class ProposalService:
             payload={"ops": ops_json, "rationale": clean_rationale},
         )
         pid = str(uuid.uuid4())
-        resource_ids = frozenset(op.resource_id for op in operations if op.resource_id is not None)
 
         with self._engine.connect().execution_options(**WRITE_OPTIONS) as conn:
             tx = conn.begin()
@@ -123,19 +125,36 @@ class ProposalService:
                 actor = actor_revalidator(conn, now)
                 ctx = CommandContext(conn=conn, actor=actor, request_id=request_id, now=now)
 
-                # Authorize every proposed operation under the submitter's current authority
+                # Derive authoritative trusted resource_ids from validated commands
+                trusted_rids: set[str] = set()
                 for op, cmd in built:
                     if cmd.human_only:
                         require_human_actor(actor)
                     require_scopes(actor, cmd.required_scopes)
-                    rid = cmd.target_resource_id()
-                    if rid is not None:
-                        require_resource_access(actor, rid)
-                    if op.resource_id is not None:
+                    if self._review_policy is not None:
+                        dec = self._review_policy.evaluate(actor, cmd, None)
+                        if dec == ReviewDecision.DENY:
+                            raise AppError(
+                                403,
+                                ErrorCode.FORBIDDEN,
+                                "Operation is denied by application policy.",
+                            )
+                    target_rid = cmd.target_resource_id()
+                    if target_rid is not None:
+                        if op.resource_id is not None and op.resource_id != target_rid:
+                            raise AppError(
+                                422,
+                                ErrorCode.VALIDATION_FAILED,
+                                "Proposal resource identifier does not match target.",
+                            )
+                        require_resource_access(actor, target_rid)
+                        trusted_rids.add(target_rid)
+                    elif op.resource_id is not None:
                         require_resource_access(actor, op.resource_id)
+                        trusted_rids.add(op.resource_id)
                     cmd.authorize(ctx)
 
-                # Idempotency replay (namespace = kind + stable actor_id + proposals.submit + key)
+                # Authorized idempotency replay (re-check ALL trusted resources!)
                 if not dry_run and key_hash is not None and self._idempotency is not None:
                     existing = self._idempotency.lookup(
                         conn,
@@ -146,8 +165,8 @@ class ProposalService:
                         now=now,
                     )
                     if existing is not None:
-                        if existing.resource_id is not None:
-                            require_resource_access(actor, existing.resource_id)
+                        for rid in trusted_rids:
+                            require_resource_access(actor, rid)
                         if existing.fingerprint != fp:
                             raise AppError(
                                 409,
@@ -157,10 +176,35 @@ class ProposalService:
                         tx.rollback()
                         return {**existing.result, "replayed": True}
 
+                # Check required revisions & stage domain validation in a savepoint
+                sp = conn.begin_nested()
+                try:
+                    for op, cmd in built:
+                        if cmd.requires_expected_revision and op.expected_revision is None:
+                            raise AppError(
+                                428,
+                                ErrorCode.PRECONDITION_REQUIRED,
+                                "An expected revision precondition is required.",
+                            )
+                        if op.expected_revision is not None:
+                            cur_rev = cmd.current_revision(ctx)
+                            if cur_rev is None:
+                                raise AppError(404, ErrorCode.NOT_FOUND, "Target record not found.")
+                            if cur_rev != op.expected_revision:
+                                raise AppError(
+                                    409,
+                                    ErrorCode.REVISION_CONFLICT,
+                                    "Record revision does not match expected revision.",
+                                )
+                        cmd.execute(ctx)
+                finally:
+                    sp.rollback()
+
                 if dry_run:
                     tx.rollback()
                     return {
                         "dry_run": True,
+                        "review_required": True,
                         "status": ProposalStatus.PENDING.value,
                         "operation_count": len(operations),
                     }
@@ -173,8 +217,9 @@ class ProposalService:
                     credential_id=actor.credential_id,
                     sponsor_id=actor.sponsor_id,
                     operations=operations,
-                    resource_ids=resource_ids,
+                    resource_ids=frozenset(trusted_rids),
                     rationale=clean_rationale,
+                    review_rationale="",
                     reviewer_id=None,
                     created_at=now,
                     reviewed_at=None,
@@ -199,6 +244,8 @@ class ProposalService:
                     ),
                 )
                 receipt = {"proposal_id": pid, "status": ProposalStatus.PENDING.value}
+                if self._idempotency is not None:
+                    self._idempotency.purge_expired(conn, now=now, limit=25)
                 if key_hash is not None and self._idempotency is not None:
                     self._idempotency.store(
                         conn,
@@ -211,7 +258,7 @@ class ProposalService:
                             entity_type="proposal",
                             entity_id=pid,
                             entity_revision=None,
-                            resource_id=next(iter(resource_ids), None),
+                            resource_id=next(iter(sorted(trusted_rids)), None),
                             result=receipt,
                             expires_at=now + ttl_seconds,
                         ),
@@ -232,7 +279,7 @@ class ProposalService:
         request_id: str,
         rationale: str = "",
     ) -> dict[str, Any]:
-        clean_rationale = rationale.strip()[:MAX_RATIONALE_LENGTH]
+        review_rationale = rationale.strip()[:MAX_RATIONALE_LENGTH]
         with self._engine.connect().execution_options(**WRITE_OPTIONS) as conn:
             tx = conn.begin()
             try:
@@ -263,14 +310,12 @@ class ProposalService:
                         "Independent human review is required for this proposal.",
                     )
 
-                # Revalidate submitter (incl. original agent credential & sponsor)
                 submitter = submitter_revalidator(conn, prop, now)
                 exec_actor = _effective_execution_actor(submitter, reviewer)
                 exec_ctx = CommandContext(
                     conn=conn, actor=exec_actor, request_id=request_id, now=now
                 )
 
-                # Stage ALL operations inside a savepoint so STALE can persist cleanly
                 savepoint = conn.begin_nested()
                 results: list[dict[str, Any]] = []
                 stale_conflict = False
@@ -280,11 +325,26 @@ class ProposalService:
                         if cmd.human_only:
                             require_human_actor(exec_actor)
                         require_scopes(exec_actor, cmd.required_scopes)
+                        if self._review_policy is not None and (
+                            self._review_policy.evaluate(exec_actor, cmd, None)
+                            == ReviewDecision.DENY
+                        ):
+                            raise AppError(
+                                403,
+                                ErrorCode.FORBIDDEN,
+                                "Operation is denied by current application policy.",
+                            )
                         target_rid = cmd.target_resource_id()
                         if target_rid is not None:
                             require_resource_access(exec_actor, target_rid)
                         cmd.authorize(exec_ctx)
 
+                        if cmd.requires_expected_revision and op.expected_revision is None:
+                            raise AppError(
+                                428,
+                                ErrorCode.PRECONDITION_REQUIRED,
+                                "Proposal is missing a required revision precondition.",
+                            )
                         if op.expected_revision is not None:
                             cur_rev = cmd.current_revision(exec_ctx)
                             if cur_rev is None or cur_rev != op.expected_revision:
@@ -328,7 +388,7 @@ class ProposalService:
                             expected_status=ProposalStatus.PENDING,
                             new_status=ProposalStatus.STALE,
                             reviewer_id=reviewer.id,
-                            rationale=clean_rationale,
+                            review_rationale=review_rationale,
                             reviewed_at=now,
                         )
                         self._audit.append(
@@ -359,7 +419,7 @@ class ProposalService:
                     expected_status=ProposalStatus.PENDING,
                     new_status=ProposalStatus.APPROVED,
                     reviewer_id=reviewer.id,
-                    rationale=clean_rationale,
+                    review_rationale=review_rationale,
                     reviewed_at=now,
                 )
                 if not changed:
@@ -405,7 +465,7 @@ class ProposalService:
         request_id: str,
         rationale: str = "",
     ) -> dict[str, Any]:
-        clean_rationale = rationale.strip()[:MAX_RATIONALE_LENGTH]
+        review_rationale = rationale.strip()[:MAX_RATIONALE_LENGTH]
         with self._engine.connect().execution_options(**WRITE_OPTIONS) as conn:
             tx = conn.begin()
             try:
@@ -424,7 +484,7 @@ class ProposalService:
                     expected_status=ProposalStatus.PENDING,
                     new_status=ProposalStatus.REJECTED,
                     reviewer_id=reviewer.id,
-                    rationale=clean_rationale,
+                    review_rationale=review_rationale,
                     reviewed_at=now,
                 )
                 if not changed:
@@ -463,7 +523,7 @@ class ProposalService:
         request_id: str,
         rationale: str = "",
     ) -> dict[str, Any]:
-        clean_rationale = rationale.strip()[:MAX_RATIONALE_LENGTH]
+        review_rationale = rationale.strip()[:MAX_RATIONALE_LENGTH]
         with self._engine.connect().execution_options(**WRITE_OPTIONS) as conn:
             tx = conn.begin()
             try:
@@ -490,7 +550,7 @@ class ProposalService:
                     expected_status=ProposalStatus.PENDING,
                     new_status=ProposalStatus.WITHDRAWN,
                     reviewer_id=actor.id if is_admin else None,
-                    rationale=clean_rationale,
+                    review_rationale=review_rationale,
                     reviewed_at=now,
                 )
                 if not changed:

@@ -169,7 +169,7 @@ def test_proposal_lifecycle_stale_cred_revocation_and_namespace_isolation(
         evts = owner.get("/api/v1/audit?limit=50").json()["items"]
         assert any(e["operation"] == "proposals.approve" and e["proposal_id"] == pid for e in evts)
 
-        # 7. Stale revision marks proposal STALE (409) with zero partial canonical writes.
+        # 7. Submit VALID proposal at rev 2, THEN bump rev to 3 -> approve marks STALE (409).
         p_stale = ac.post(
             "/api/v1/proposals",
             headers=a_hdrs,
@@ -179,7 +179,7 @@ def test_proposal_lifecycle_stale_cred_revocation_and_namespace_isolation(
                         "op_id": "collections.update",
                         "version": 1,
                         "resource_id": col_a,
-                        "expected_revision": 1,
+                        "expected_revision": 2,
                         "payload": {"title": "Should Not Apply"},
                     }
                 ]
@@ -187,6 +187,15 @@ def test_proposal_lifecycle_stale_cred_revocation_and_namespace_isolation(
         )
         assert p_stale.status_code == 202
         spid = p_stale.json()["proposal_id"]
+        # Owner updates col_a directly (rev 2 -> 3) making the pending proposal stale
+        assert (
+            owner.patch(
+                f"/api/v1/collections/{col_a}",
+                headers=o_hdrs,
+                json={"title": "Concurrent Owner Edit", "expected_revision": 2},
+            ).status_code
+            == 200
+        )
         assert (
             owner.post(f"/api/v1/proposals/{spid}/approve", headers=o_hdrs, json={}).status_code
             == 409
@@ -234,7 +243,7 @@ def test_proposal_lifecycle_stale_cred_revocation_and_namespace_isolation(
                         "op_id": "collections.update",
                         "version": 1,
                         "resource_id": col_a,
-                        "expected_revision": 2,
+                        "expected_revision": 3,
                         "payload": {"title": "After Revoke"},
                     }
                 ]
@@ -258,3 +267,68 @@ def test_proposal_lifecycle_stale_cred_revocation_and_namespace_isolation(
                 [r[0] for r in conn.execute(text("SELECT operations_json FROM proposals"))]
             )
             assert tok not in all_ops
+
+
+def test_mandatory_review_on_patch_and_strict_schemas(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    app = create_app(data_dir, cookie_config=DEV_COOKIE)
+    with TestClient(app) as owner:
+        csrf = _claim(owner, data_dir)
+        o_hdrs = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
+        col = owner.post("/api/v1/collections", headers=o_hdrs, json={"title": "C"}).json()["id"]
+        aid = owner.post(
+            "/api/v1/agents",
+            headers=o_hdrs,
+            json={"name": "A", "scopes": ["items:read", "items:write"], "resource_grants": [col]},
+        ).json()["id"]
+        tok = owner.post(f"/api/v1/agents/{aid}/credentials", headers=o_hdrs, json={}).json()[
+            "token"
+        ]
+        ac = TestClient(app)
+        a_hdrs = {"Authorization": f"Bearer {tok}"}
+
+        # Ordinary PATCH by agent MUST return 202 PENDING proposal (zero bypass!)
+        r = ac.patch(
+            f"/api/v1/collections/{col}",
+            headers=a_hdrs,
+            json={"title": "Proposed", "expected_revision": 1},
+        )
+        assert r.status_code == 202
+        assert r.json()["status"] == "PENDING"
+        assert owner.get("/api/v1/collections").json()["items"][0]["title"] == "C"
+
+        # Extra unknown field in proposal payload rejected (422)
+        bad_extra = ac.post(
+            "/api/v1/proposals",
+            headers=a_hdrs,
+            json={
+                "operations": [
+                    {
+                        "op_id": "collections.update",
+                        "version": 1,
+                        "resource_id": col,
+                        "expected_revision": 1,
+                        "payload": {"title": "X", "evil": 1},
+                    }
+                ]
+            },
+        )
+        assert bad_extra.status_code == 422
+
+        # Conflicting resource_id vs payload.collection_id rejected (422)
+        bad_rid = ac.post(
+            "/api/v1/proposals",
+            headers=a_hdrs,
+            json={
+                "operations": [
+                    {
+                        "op_id": "collections.update",
+                        "version": 1,
+                        "resource_id": col,
+                        "expected_revision": 1,
+                        "payload": {"title": "X", "collection_id": "other"},
+                    }
+                ]
+            },
+        )
+        assert bad_rid.status_code == 422

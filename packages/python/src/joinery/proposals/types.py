@@ -66,6 +66,7 @@ class ProposalRecord:
     operations: tuple[ProposalOperation, ...]
     resource_ids: frozenset[str]
     rationale: str
+    review_rationale: str
     reviewer_id: str | None
     created_at: float
     reviewed_at: float | None
@@ -138,6 +139,6 @@ class ProposalStore(Protocol):
         expected_status: ProposalStatus,
         new_status: ProposalStatus,
         reviewer_id: str | None,
-        rationale: str,
+        review_rationale: str,
         reviewed_at: float,
     ) -> bool: ...

@@ -58,7 +58,7 @@ def _claim(client: TestClient, data_dir: Path) -> str:
     return str(r.json()["csrf_token"])
 
 
-def test_j2c_r08_proposal_filer_cannot_bypass_review_required(tmp_path: Path) -> None:
+def test_j2d_deny_decision_blocks_even_with_proposal_filer(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
     db_path = data_dir / "db" / "reference.sqlite3"
     engine = create_db_engine(db_path)
@@ -78,9 +78,9 @@ def test_j2c_r08_proposal_filer_cannot_bypass_review_required(tmp_path: Path) ->
 
         called = [False]
 
-        class AlwaysReview:
-            def requires_review(self, _a: Any, _c: Any, _s: Any) -> bool:
-                return True
+        class AlwaysDeny:
+            def evaluate(self, _a: Any, _c: Any, _s: Any) -> str:
+                return "DENY"
 
         class StubProposalFiler:
             def file_proposal(
@@ -92,7 +92,7 @@ def test_j2c_r08_proposal_filer_cannot_bypass_review_required(tmp_path: Path) ->
         p = Pipeline(
             engine,
             audit_store=SqliteAuditStore(),
-            review_policy=AlwaysReview(),
+            review_policy=AlwaysDeny(),  # type: ignore[arg-type]
             proposal_filer=StubProposalFiler(),
         )
         with pytest.raises(AppError) as exc:
@@ -101,8 +101,8 @@ def test_j2c_r08_proposal_filer_cannot_bypass_review_required(tmp_path: Path) ->
                 actor_revalidator=reval,
                 request_id="req-r08",
             )
-        assert exc.value.status == 409
-        assert exc.value.code == "REVIEW_REQUIRED"
+        assert exc.value.status == 403
+        assert exc.value.code == "FORBIDDEN"
         assert called[0] is False
         with engine.connect() as conn:
             assert conn.execute(text("SELECT COUNT(*) FROM collections")).scalar() == 0

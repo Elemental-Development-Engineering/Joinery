@@ -1,4 +1,4 @@
-"""Add app-owned proposals table for J2-D."""
+"""Add app-owned proposals table for J2-D (separate submission and review rationale)."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ def upgrade() -> None:
             operations_json TEXT NOT NULL,
             resource_ids_json TEXT NOT NULL,
             rationale TEXT NOT NULL DEFAULT '',
+            review_rationale TEXT NOT NULL DEFAULT '',
             reviewer_id TEXT,
             created_at REAL NOT NULL,
             reviewed_at REAL

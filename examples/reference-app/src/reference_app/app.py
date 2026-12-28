@@ -47,6 +47,7 @@ from joinery.db.migrations import SchemaState, schema_status, upgrade_database
 from joinery.db.readiness import ReadinessReport, check_database_ready, check_storage_writable
 from joinery.errors import AppError, ErrorCode, error_body, validation_failed
 from joinery.lock import InstanceLock
+from joinery.proposals import ProposalOperation, ProposalService
 from joinery.storage import preflight_data_dir
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
@@ -55,6 +56,7 @@ from . import agents as ref_agents
 from . import auth as ref_auth
 from . import command_store as ref_cmd_store
 from . import commands
+from . import proposal_store as ref_proposals
 
 _SRC_ROOT = Path(__file__).resolve().parent.parent
 APP_ROOT = _SRC_ROOT if (_SRC_ROOT / "migrations").is_dir() else _SRC_ROOT.parent
@@ -66,7 +68,16 @@ AUTH_BODY_MAX_BYTES = 8192
 _FORBIDDEN_QUERY_CREDS = frozenset({"token", "access_token", "api_key"})
 
 ROLE_SCOPES: dict[str, frozenset[str]] = {
-    "owner": frozenset({"items:read", "items:write", "agents:read", "agents:manage", "audit:read"}),
+    "owner": frozenset(
+        {
+            "items:read",
+            "items:write",
+            "agents:read",
+            "agents:manage",
+            "audit:read",
+            "proposals:review",
+        }
+    ),
     "viewer": frozenset({"items:read"}),
 }
 KNOWN_AGENT_SCOPES: frozenset[str] = frozenset({"items:read", "items:write"})
@@ -118,6 +129,26 @@ class RegisterAgentBody(BaseModel):
     description: str = Field(default="", max_length=500)
     scopes: list[str] = Field(default_factory=lambda: ["items:read"], max_length=20)
     resource_grants: list[str] | None = Field(default=None, max_length=50)
+
+
+class ProposalOpBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    op_id: str = Field(min_length=1, max_length=64)
+    version: int = Field(default=1, ge=1)
+    resource_id: str | None = Field(default=None, max_length=64)
+    expected_revision: int | None = Field(default=None, ge=1)
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class SubmitProposalBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    rationale: str = Field(default="", max_length=500)
+    operations: list[ProposalOpBody] = Field(min_length=1, max_length=20)
+
+
+class ReviewProposalBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    rationale: str = Field(default="", max_length=500)
 
 
 class IssueCredentialBody(BaseModel):
@@ -198,6 +229,16 @@ def create_app(
     setup_limiter = SlidingWindowLimiter(setup_limit, 60.0, clock=mono_clock)
     bearer_limiter = SlidingWindowLimiter(bearer_limit, 60.0, clock=mono_clock)
     global_limiter = SlidingWindowLimiter(global_auth_limit, 60.0, clock=mono_clock)
+    proposals_store = ref_proposals.SqliteProposalStore()
+    proposal_service = ProposalService(
+        engine,
+        store=proposals_store,
+        registry=ref_proposals.build_registry(),
+        audit_store=ref_cmd_store.SqliteAuditStore(),
+        idempotency_store=ref_cmd_store.SqliteIdempotencyStore(),
+        allow_human_self_review=False,
+        clock=clock,
+    )
     pipeline = Pipeline(
         engine,
         audit_store=ref_cmd_store.SqliteAuditStore(),
@@ -304,6 +345,7 @@ def create_app(
         if (
             path in ("/api/v1/setup", "/api/v1/auth/login", "/api/v1/auth/logout")
             or path.startswith("/api/v1/agents")
+            or path.startswith("/api/v1/proposals")
         ) and request.method in ("POST", "PUT", "PATCH"):
             cl_headers = [
                 v.decode("latin-1").strip()
@@ -841,7 +883,13 @@ def create_app(
     def require_audit_read(request: Request) -> Actor:
         actor = _resolve_request_actor(request, mutation=False)
         require_human_actor(actor)
-        require_scopes(actor, ("audit:read",))
+        require_scopes(
+            actor,
+            (
+                "audit:read",
+                "proposals:review",
+            ),
+        )
         if actor.resource_grants is not None:
             raise AppError(403, ErrorCode.FORBIDDEN, "Audit history requires unrestricted access.")
         return actor
@@ -981,5 +1029,117 @@ def create_app(
             ),
         )
         return _mut_response(outcome, 200)
+
+    # --- Human-reviewed proposals (J2-D) ---
+
+    def require_mutation_actor(request: Request) -> Actor:
+        return _resolve_request_actor(request, mutation=True)
+
+    def _submitter_reval(conn: Any, prop: Any, tx_now: float) -> Actor:
+        return ref_proposals.revalidate_submitter_on_conn(
+            conn, prop, tx_now, role_scopes=ROLE_SCOPES
+        )
+
+    @app.get("/api/v1/proposals")
+    def list_proposals(
+        status: str | None = None,
+        limit: int = 50,
+        actor: Actor = Depends(require_read_actor),
+    ) -> dict[str, Any]:
+        return {
+            "items": ref_proposals.list_authorized_proposals(
+                engine, actor, status=status, limit=limit
+            )
+        }
+
+    @app.get("/api/v1/proposals/{proposal_id}")
+    def get_proposal(
+        proposal_id: str,
+        actor: Actor = Depends(require_read_actor),
+    ) -> dict[str, Any]:
+        with engine.connect() as conn:
+            rec = proposals_store.get(conn, proposal_id)
+        if rec is None:
+            raise AppError(404, ErrorCode.NOT_FOUND, "Proposal not found.")
+        for rid in rec.resource_ids:
+            require_resource_access(actor, rid)
+        return ref_proposals.format_proposal(rec)
+
+    @app.post("/api/v1/proposals", status_code=202)
+    def submit_proposal(
+        body: SubmitProposalBody,
+        request: Request,
+        dry_run: bool = False,
+        actor: Actor = Depends(require_write_actor),
+    ) -> JSONResponse:
+        del actor
+        ops = tuple(
+            ProposalOperation(
+                op_id=op.op_id,
+                version=op.version,
+                payload=op.payload,
+                resource_id=op.resource_id,
+                expected_revision=op.expected_revision,
+            )
+            for op in body.operations
+        )
+        res = proposal_service.submit(
+            ops,
+            actor_revalidator=_tx_revalidator(request, mutation=True),
+            request_id=_safe_request_id(request),
+            rationale=body.rationale,
+            idempotency_key=_extract_idempotency_key(request),
+            dry_run=dry_run,
+        )
+        hdrs = {"X-Idempotent-Replay": "true"} if res.get("replayed") else {}
+        return JSONResponse(status_code=200 if dry_run else 202, content=res, headers=hdrs)
+
+    @app.post("/api/v1/proposals/{proposal_id}/approve")
+    def approve_proposal(
+        proposal_id: str,
+        body: ReviewProposalBody,
+        request: Request,
+        actor: Actor = Depends(require_mutation_actor),
+    ) -> dict[str, Any]:
+        require_human_actor(actor)
+        require_scopes(actor, ("proposals:review",))
+        return proposal_service.approve(
+            proposal_id,
+            reviewer_revalidator=_tx_revalidator(request, mutation=True),
+            submitter_revalidator=_submitter_reval,
+            request_id=_safe_request_id(request),
+            rationale=body.rationale,
+        )
+
+    @app.post("/api/v1/proposals/{proposal_id}/reject")
+    def reject_proposal(
+        proposal_id: str,
+        body: ReviewProposalBody,
+        request: Request,
+        actor: Actor = Depends(require_mutation_actor),
+    ) -> dict[str, Any]:
+        require_human_actor(actor)
+        require_scopes(actor, ("proposals:review",))
+        return proposal_service.reject(
+            proposal_id,
+            reviewer_revalidator=_tx_revalidator(request, mutation=True),
+            request_id=_safe_request_id(request),
+            rationale=body.rationale,
+        )
+
+    @app.post("/api/v1/proposals/{proposal_id}/withdraw")
+    def withdraw_proposal(
+        proposal_id: str,
+        body: ReviewProposalBody,
+        request: Request,
+        actor: Actor = Depends(require_mutation_actor),
+    ) -> dict[str, Any]:
+        del actor
+        return proposal_service.withdraw(
+            proposal_id,
+            actor_revalidator=_tx_revalidator(request, mutation=True),
+            request_id=_safe_request_id(request),
+            rationale=body.rationale,
+        )
 
     return app

@@ -175,6 +175,17 @@ def test_redaction_cache_control_oversized_and_stale_handoff(tmp_path: Path) -> 
         assert secret not in r.text
         assert r.headers.get("cache-control") == "no-store"
 
+        # Secret placed in unexpected JSON field NAME must also be redacted.
+        key_secret = "KEY_SECRET_SENTINEL_99999"
+        rk = client.post(
+            "/api/v1/auth/login",
+            headers={"Origin": ORIGIN},
+            json={"username": "owner", "password": "pw", key_secret: "v"},
+        )
+        assert rk.status_code == 422
+        assert key_secret not in rk.text
+        assert "<redacted>" in rk.text
+
         # Oversized body rejected before parsing / hashing.
         big = client.post(
             "/api/v1/auth/login",
@@ -246,6 +257,19 @@ def test_owner_claim_concurrent_login_csrf_expiry_logout_fixation(tmp_path: Path
             pw_hash = conn.execute(text("SELECT password_hash FROM users")).scalar()
         assert str(pw_hash).startswith("$argon2id$")
 
+        r_wrong = client.post(
+            "/api/v1/auth/login",
+            headers={"Origin": ORIGIN},
+            json={"username": "owner", "password": "wrong-password-123"},
+        )
+        r_unk = client.post(
+            "/api/v1/auth/login",
+            headers={"Origin": ORIGIN},
+            json={"username": "nobody", "password": "wrong-password-123"},
+        )
+        assert r_wrong.status_code == 401 and r_unk.status_code == 401
+        assert r_wrong.json()["error"]["message"] == r_unk.json()["error"]["message"]
+
         old_cookie = client.cookies.get("reference_app_session")
         r_login = client.post(
             "/api/v1/auth/login",
@@ -258,10 +282,15 @@ def test_owner_claim_concurrent_login_csrf_expiry_logout_fixation(tmp_path: Path
         csrf = r_login.json()["csrf_token"]
         assert new_cookie != old_cookie
 
-        # Old cookie rejected (fixation prevention).
-        with TestClient(app) as old_client:
-            old_client.cookies.set("reference_app_session", old_cookie or "")
-            assert old_client.get("/api/v1/auth/me").status_code == 401
+        # Old cookie rejected (fixation prevention) without nested lifespan/lock.
+        client.cookies.set("reference_app_session", old_cookie or "")
+        assert client.get("/api/v1/auth/me").status_code == 401
+        client.cookies.set("reference_app_session", new_cookie or "")
+
+        # Malformed session cookie rejected cleanly.
+        client.cookies.set("reference_app_session", "bad!!cookie")
+        assert client.get("/api/v1/collections").status_code == 401
+        client.cookies.set("reference_app_session", new_cookie or "")
 
         # Missing CSRF / untrusted Origin / untrusted Host denied.
         assert (
@@ -300,8 +329,34 @@ def test_owner_claim_concurrent_login_csrf_expiry_logout_fixation(tmp_path: Path
             ).status_code
             == 200
         )
+        # Revoked session cannot be replayed after logout.
+        client.cookies.set("reference_app_session", new_cookie or "")
+        assert client.get("/api/v1/collections").status_code == 401
         purged = ref_auth.purge_expired_or_revoked_sessions(app.state.engine, now=wall[0])
         assert purged >= 1
+
+        # Reused setup code rejected on already-claimed instance.
+        reused = client.post(
+            "/api/v1/setup",
+            headers={"Origin": ORIGIN},
+            json={
+                "setup_code": code,
+                "username": "owner2",
+                "display_name": "Owner2",
+                "password": "correct-horse-battery",
+            },
+        )
+        assert reused.status_code == 409
+
+        # Session expiration enforced via clock advance.
+        r_exp = client.post(
+            "/api/v1/auth/login",
+            headers={"Origin": ORIGIN},
+            json={"username": "owner", "password": "correct-horse-battery"},
+        )
+        assert r_exp.status_code == 200
+        wall[0] += 8 * 24 * 3600.0
+        assert client.get("/api/v1/collections").status_code == 401
 
         # Viewer role can read but cannot write.
         with app.state.engine.begin() as conn:
@@ -312,6 +367,7 @@ def test_owner_claim_concurrent_login_csrf_expiry_logout_fixation(tmp_path: Path
             json={"username": "owner", "password": "correct-horse-battery"},
         )
         assert r_v.status_code == 200
+        client.cookies.set("reference_app_session", r_v.cookies.get("reference_app_session", ""))
         v_csrf = r_v.json()["csrf_token"]
         assert client.get("/api/v1/collections").status_code == 200
         w_denied = client.post(

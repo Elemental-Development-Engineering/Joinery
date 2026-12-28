@@ -21,6 +21,7 @@ __all__ = [
 ]
 
 _LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
 
 
 def parse_host_header(raw_host: str) -> tuple[str, int | None] | None:
@@ -45,14 +46,14 @@ def parse_host_header(raw_host: str) -> tuple[str, int | None] | None:
             return None
         rest = value[end + 1 :]
         if rest:
-            if not rest.startswith(":") or not rest[1:].isdigit():
+            if not rest.startswith(":") or not _ASCII_DIGITS_RE.fullmatch(rest[1:]):
                 return None
             port = int(rest[1:])
         host = f"[{ip_text}]"
     else:
         if ":" in value:
             host_part, port_part = value.rsplit(":", 1)
-            if ":" in host_part or not port_part.isdigit():
+            if ":" in host_part or not _ASCII_DIGITS_RE.fullmatch(port_part):
                 return None
             port = int(port_part)
             host = host_part
@@ -171,7 +172,10 @@ def origin_matches(
         return False
     if "," in origin or any(ord(ch) <= 32 or ord(ch) == 127 for ch in origin):
         return False
-    parsed = urlsplit(origin.strip())
+    try:
+        parsed = urlsplit(origin.strip())
+    except ValueError:
+        return False
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         return False
     if parsed.username or parsed.password:

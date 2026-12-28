@@ -13,6 +13,7 @@ from fastapi import Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from joinery.auth import (
+    BodyTooLarge,
     HostPolicy,
     SessionCookieConfig,
     SetupCode,
@@ -25,6 +26,8 @@ from joinery.auth import (
     origin_matches,
     password_errors,
     rate_limited,
+    read_bounded_body,
+    replay_receive,
     require_scopes,
     resolve_human_actor,
     username_errors,
@@ -91,6 +94,11 @@ def _env_hosts() -> frozenset[str]:
     return frozenset(base)
 
 
+def _env_trusted_proxies() -> frozenset[str]:
+    raw = os.environ.get("JOINERY_TRUSTED_PROXIES", "")
+    return frozenset(p.strip() for p in raw.split(",") if p.strip())
+
+
 def _cookie_config_from_env() -> SessionCookieConfig:
     name = os.environ.get("JOINERY_SESSION_COOKIE_NAME", DEFAULT_COOKIE_NAME)
     allow_http = os.environ.get("JOINERY_ALLOW_INSECURE_HTTP", "false").lower() in (
@@ -120,7 +128,9 @@ def create_app(
     """Build a reference app instance with J2-A hardened human identity."""
     resolved_dir = data_dir or Path(os.environ.get("JOINERY_DATA_DIR", "/data"))
     resolved_migrations = migrations_dir or MIGRATIONS_DIR
-    policy = host_policy or HostPolicy(allowed_hosts=_env_hosts())
+    policy = host_policy or HostPolicy(
+        allowed_hosts=_env_hosts(), trusted_proxies=_env_trusted_proxies()
+    )
     cookies = cookie_config or _cookie_config_from_env()
 
     preflight_data_dir(resolved_dir)
@@ -179,7 +189,7 @@ def create_app(
 
     @app.middleware("http")
     async def _security_middleware(request: Request, call_next: Any) -> Response:
-        host, _scheme = _effective_origin(request)
+        host, scheme = _effective_origin(request)
         if not policy.host_allowed(host):
             return JSONResponse(
                 status_code=400,
@@ -189,9 +199,78 @@ def create_app(
                     request_id=request.headers.get("x-request-id"),
                 ),
             )
-        if request.url.path in ("/api/v1/setup", "/api/v1/auth/login", "/api/v1/auth/logout"):
-            body = await request.body()
-            if len(body) > AUTH_BODY_MAX_BYTES:
+        path = request.url.path
+        if (
+            cookies.secure
+            and path.startswith("/api/v1/")
+            and path != "/api/v1/setup"
+            and scheme != "https"
+        ):
+            return JSONResponse(
+                status_code=403,
+                content=error_body(
+                    ErrorCode.FORBIDDEN,
+                    "HTTPS is required for credential-bearing requests.",
+                    request_id=request.headers.get("x-request-id"),
+                ),
+                headers={"Cache-Control": "no-store"},
+            )
+        if (
+            cookies.secure
+            and path == "/api/v1/setup"
+            and request.method == "POST"
+            and scheme != "https"
+        ):
+            return JSONResponse(
+                status_code=403,
+                content=error_body(
+                    ErrorCode.FORBIDDEN,
+                    "HTTPS is required for credential-bearing requests.",
+                    request_id=request.headers.get("x-request-id"),
+                ),
+                headers={"Cache-Control": "no-store"},
+            )
+        if path in ("/api/v1/setup", "/api/v1/auth/login", "/api/v1/auth/logout"):
+            cl_headers = [
+                v.decode("latin-1").strip()
+                for k, v in request.scope["headers"]
+                if k.lower() == b"content-length"
+            ]
+            if len(cl_headers) > 1:
+                return JSONResponse(
+                    status_code=400,
+                    content=error_body(
+                        ErrorCode.VALIDATION_FAILED,
+                        "Ambiguous Content-Length header.",
+                        request_id=request.headers.get("x-request-id"),
+                    ),
+                    headers={"Cache-Control": "no-store"},
+                )
+            if cl_headers:
+                raw_cl = cl_headers[0]
+                if not raw_cl.isascii() or not raw_cl.isdigit():
+                    return JSONResponse(
+                        status_code=400,
+                        content=error_body(
+                            ErrorCode.VALIDATION_FAILED,
+                            "Invalid Content-Length header.",
+                            request_id=request.headers.get("x-request-id"),
+                        ),
+                        headers={"Cache-Control": "no-store"},
+                    )
+                if int(raw_cl) > AUTH_BODY_MAX_BYTES:
+                    return JSONResponse(
+                        status_code=413,
+                        content=error_body(
+                            ErrorCode.REQUEST_TOO_LARGE,
+                            "Authentication request body is too large.",
+                            request_id=request.headers.get("x-request-id"),
+                        ),
+                        headers={"Cache-Control": "no-store"},
+                    )
+            try:
+                bounded = await read_bounded_body(request._receive, AUTH_BODY_MAX_BYTES)
+            except BodyTooLarge:
                 return JSONResponse(
                     status_code=413,
                     content=error_body(
@@ -201,8 +280,9 @@ def create_app(
                     ),
                     headers={"Cache-Control": "no-store"},
                 )
+            request._receive = replay_receive(bounded)
         response: Response = await call_next(request)
-        if request.url.path.startswith("/api/v1/"):
+        if path.startswith("/api/v1/"):
             response.headers["Cache-Control"] = "no-store"
         return response
 

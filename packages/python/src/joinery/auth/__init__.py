@@ -1,6 +1,7 @@
 """Human identity, actor resolution, redaction, setup codes, sessions, and host policy."""
 
 from joinery.auth.actor import require_scopes, resolve_human_actor
+from joinery.auth.body_limit import BodyTooLarge, read_bounded_body, replay_receive
 from joinery.auth.host_origin import (
     HostPolicy,
     effective_host_and_scheme,
@@ -49,6 +50,7 @@ __all__ = [
     "PASSWORD_MAX",
     "PASSWORD_MIN",
     "USERNAME_PATTERN",
+    "BodyTooLarge",
     "HostPolicy",
     "IssuedSession",
     "SessionCookieConfig",
@@ -71,6 +73,8 @@ __all__ = [
     "parse_host_header",
     "password_errors",
     "rate_limited",
+    "read_bounded_body",
+    "replay_receive",
     "require_scopes",
     "resolve_human_actor",
     "sanitize_validation_errors",

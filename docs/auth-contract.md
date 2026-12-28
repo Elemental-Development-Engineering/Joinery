@@ -22,3 +22,9 @@
   - Direct-access profile: empty `trusted_proxies`; `X-Forwarded-*` ignored.
   - Reverse-proxy profile: configure exact `trusted_proxies` IPs/CIDRs and ensure the proxy overwrites untrusted incoming `X-Forwarded-Host` and `X-Forwarded-Proto`.
 - **Resource limits:** Authentication request bodies are capped at 8,192 bytes (`413 REQUEST_TOO_LARGE`) before JSON parsing or Argon2 hashing. Global and per-client `SlidingWindowLimiter` bounds prevent unbounded auth load (`429 RATE_LIMITED` + `Retry-After`).
+- **Container proxy & HTTPS configuration:**
+  - `JOINERY_TRUSTED_PROXIES`: comma-separated IP addresses or CIDRs of trusted reverse proxies (empty by default).
+  - `JOINERY_ALLOWED_HOSTS`: comma-separated additional allowed hostnames.
+  - When `secure=True` (default), credential-bearing and authenticated `/api/v1/*` requests over effective `http` are refused with `403 FORBIDDEN` (`GET /healthz`, `GET /readyz`, and `GET /api/v1/setup` remain accessible). Set `JOINERY_ALLOW_INSECURE_HTTP=true` only for explicit local HTTP development.
+- **Bounded streaming ingestion:** Authentication request bodies are read incrementally via `joinery.auth.body_limit.read_bounded_body` (stopping immediately at `AUTH_BODY_MAX_BYTES`), rejecting oversized declared `Content-Length` or streamed/chunked bodies with `413 REQUEST_TOO_LARGE` before JSON parsing or password hashing.
+- **Validation key redaction:** `sanitize_validation_errors` replaces unknown user-supplied field names (e.g. `extra_forbidden` keys) in `loc` with `"<redacted>"` so secrets placed in field names are never echoed.

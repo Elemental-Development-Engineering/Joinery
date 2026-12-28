@@ -1,0 +1,31 @@
+# Proposed CI workflow (placed here because the bot token does not hold workflows permission).
+# Owner may copy this file to .github/workflows/ci.yml.
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --locked
+      - run: uv run ruff check packages examples tests
+      - run: uv run ruff format --check packages examples tests
+      - run: uv run mypy
+      - run: uv run pytest -v
+      - run: make wheel-check
+      - run: sh scripts/container_smoke.sh
+      - name: Secret scan (filenames only; never prints matched values)
+        run: |
+          if git grep -lE "BEGIN (RSA|EC|OPENSSH) PRIVATE KEY|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}"; then
+            echo "Potential secret pattern detected in file(s) listed above"
+            exit 1
+          fi
+      - name: Lightweight dependency metadata check (full SBOM/license audit in J5)
+        run: |
+          uv run python -c "import importlib.metadata as m; print(\"checked\", len(list(m.distributions())), \"installed distributions\")"

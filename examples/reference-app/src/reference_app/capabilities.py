@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
+from joinery.auth import require_scopes
+from joinery.contracts.actor import Actor
 from joinery.contracts.registry import ApplicationRegistry, OperationSpec
 from joinery.errors import ErrorCode
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import Engine, text
 
 from . import commands
 
@@ -48,7 +51,7 @@ class UpdateCollectionIn(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     collection_id: str = Field(min_length=1, max_length=64)
     title: str = Field(min_length=1, max_length=200)
-    expected_revision: int = Field(ge=1)
+    expected_revision: int | None = Field(default=None, ge=1)
 
 
 class CreateItemIn(BaseModel):
@@ -64,7 +67,7 @@ class UpdateItemIn(BaseModel):
     collection_id: str = Field(min_length=1, max_length=64)
     name: str = Field(min_length=1, max_length=200)
     note: str = Field(default="", max_length=2000)
-    expected_revision: int = Field(ge=1)
+    expected_revision: int | None = Field(default=None, ge=1)
 
 
 class ApproveProposalIn(BaseModel):
@@ -76,6 +79,48 @@ class ApproveProposalIn(BaseModel):
 class ProposalReceiptOut(BaseModel):
     proposal_id: str
     status: str
+
+
+def query_collections(engine: Engine, actor: Actor) -> dict[str, Any]:
+    """Authorization-aware collections query shared by REST and future MCP."""
+    require_scopes(actor, ("items:read",))
+    if actor.resource_grants is not None:
+        if not actor.resource_grants:
+            return {"items": []}
+        ids = sorted(actor.resource_grants)
+        placeholders = ", ".join(f":id{i}" for i in range(len(ids)))
+        params = {f"id{i}": v for i, v in enumerate(ids)}
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT id, title, revision, created_at FROM collections "  # noqa: S608
+                    f"WHERE id IN ({placeholders}) ORDER BY created_at, id"
+                ),
+                params,
+            ).mappings()
+            return {"items": [dict(r) for r in rows]}
+    return {"items": commands.list_collections(engine)}
+
+
+def query_items(engine: Engine, actor: Actor) -> dict[str, Any]:
+    """Authorization-aware items query shared by REST and future MCP."""
+    require_scopes(actor, ("items:read",))
+    if actor.resource_grants is not None:
+        if not actor.resource_grants:
+            return {"items": []}
+        ids = sorted(actor.resource_grants)
+        placeholders = ", ".join(f":id{i}" for i in range(len(ids)))
+        params = {f"id{i}": v for i, v in enumerate(ids)}
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT id, collection_id, name, note, revision, created_at "  # noqa: S608
+                    f"FROM items WHERE collection_id IN ({placeholders}) ORDER BY created_at, id"
+                ),
+                params,
+            ).mappings()
+            return {"items": [dict(r) for r in rows]}
+    return {"items": commands.list_items(engine)}
 
 
 def _make_create_collection(m: BaseModel) -> commands.CreateCollectionCmd:
@@ -118,7 +163,7 @@ def build_application_registry() -> ApplicationRegistry:
             required_scopes=("items:read",),
             supports_idempotency=False,
             supports_dry_run=False,
-            query_handler=commands.list_collections,
+            query_handler=query_collections,
         )
     )
     reg.register(
@@ -133,7 +178,7 @@ def build_application_registry() -> ApplicationRegistry:
             required_scopes=("items:read",),
             supports_idempotency=False,
             supports_dry_run=False,
-            query_handler=commands.list_items,
+            query_handler=query_items,
         )
     )
     reg.register(

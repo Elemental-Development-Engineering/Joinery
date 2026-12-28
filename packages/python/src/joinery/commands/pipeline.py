@@ -185,6 +185,7 @@ class Pipeline:
             operation=command.operation,
             payload=command.fingerprint_payload(),
             expected_revision=opts.expected_revision,
+            operation_version=operation_version,
         )
 
         with self._engine.connect().execution_options(**WRITE_OPTIONS) as conn:

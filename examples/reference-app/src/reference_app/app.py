@@ -1,9 +1,11 @@
-"""FastAPI application factory for the Joinery reference app (J2-A + J2-B)."""
+"""FastAPI application factory for the Joinery reference app (J2-A + J2-B hardened)."""
 
 from __future__ import annotations
 
 import os
+import re
 import time
+import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -35,7 +37,6 @@ from joinery.auth import (
     resolve_agent_actor,
     resolve_human_actor,
     username_errors,
-    validate_agent_grants_within_sponsor,
     validation_error_body,
     verify_password,
 )
@@ -48,6 +49,7 @@ from joinery.errors import AppError, ErrorCode, error_body, validation_failed
 from joinery.lock import InstanceLock
 from joinery.storage import preflight_data_dir
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import text
 
 from . import agents as ref_agents
 from . import auth as ref_auth
@@ -60,8 +62,11 @@ MIGRATIONS_DIR = Path(os.environ.get("JOINERY_MIGRATIONS_DIR", str(APP_ROOT / "m
 
 DEFAULT_COOKIE_NAME = "reference_app_session"
 AUTH_BODY_MAX_BYTES = 8192
+_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_FORBIDDEN_QUERY_CREDS = frozenset({"token", "access_token", "api_key"})
+
 ROLE_SCOPES: dict[str, frozenset[str]] = {
-    "owner": frozenset({"items:read", "items:write"}),
+    "owner": frozenset({"items:read", "items:write", "agents:read", "agents:manage"}),
     "viewer": frozenset({"items:read"}),
 }
 KNOWN_AGENT_SCOPES: frozenset[str] = frozenset({"items:read", "items:write"})
@@ -88,7 +93,7 @@ class CreateCollectionBody(BaseModel):
 
 class CreateItemBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    collection_id: str = Field(min_length=1)
+    collection_id: str = Field(min_length=1, max_length=64)
     name: str = Field(min_length=1, max_length=200)
     note: str = Field(default="", max_length=2000)
 
@@ -97,14 +102,21 @@ class RegisterAgentBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=100)
     description: str = Field(default="", max_length=500)
-    scopes: list[str] = Field(default_factory=lambda: ["items:read"])
-    resource_grants: list[str] | None = None
+    scopes: list[str] = Field(default_factory=lambda: ["items:read"], max_length=20)
+    resource_grants: list[str] | None = Field(default=None, max_length=50)
 
 
 class IssueCredentialBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    scopes: list[str] | None = None
+    scopes: list[str] | None = Field(default=None, max_length=20)
     ttl_seconds: float = Field(default=ref_agents.DEFAULT_CRED_TTL_SECONDS, gt=0, le=365 * 86400)
+
+
+def _safe_request_id(request: Request) -> str:
+    raw = request.headers.get("x-request-id", "")
+    if _SAFE_REQUEST_ID_RE.fullmatch(raw):
+        return raw
+    return uuid.uuid4().hex
 
 
 def _env_hosts() -> frozenset[str]:
@@ -143,11 +155,12 @@ def create_app(
     setup_ttl_seconds: float = 3600.0,
     login_limit: int = 10,
     setup_limit: int = 10,
-    global_auth_limit: int = 60,
+    bearer_limit: int = 60,
+    global_auth_limit: int = 120,
     clock: Callable[[], float] = time.time,
     mono_clock: Callable[[], float] = time.monotonic,
 ) -> FastAPI:
-    """Build a reference app instance with J2-A human identity and J2-B sponsored agents."""
+    """Build a reference app instance with J2-A human identity and J2-B hardened agents."""
     resolved_dir = data_dir or Path(os.environ.get("JOINERY_DATA_DIR", "/data"))
     resolved_migrations = migrations_dir or MIGRATIONS_DIR
     policy = host_policy or HostPolicy(
@@ -167,6 +180,7 @@ def create_app(
     )
     login_limiter = SlidingWindowLimiter(login_limit, 60.0, clock=mono_clock)
     setup_limiter = SlidingWindowLimiter(setup_limit, 60.0, clock=mono_clock)
+    bearer_limiter = SlidingWindowLimiter(bearer_limit, 60.0, clock=mono_clock)
     global_limiter = SlidingWindowLimiter(global_auth_limit, 60.0, clock=mono_clock)
 
     @asynccontextmanager
@@ -212,6 +226,7 @@ def create_app(
 
     @app.middleware("http")
     async def _security_middleware(request: Request, call_next: Any) -> Response:
+        req_id = _safe_request_id(request)
         host, scheme = _effective_origin(request)
         if not policy.host_allowed(host):
             return JSONResponse(
@@ -219,10 +234,20 @@ def create_app(
                 content=error_body(
                     ErrorCode.HOST_NOT_ALLOWED,
                     "Host header is not allowed.",
-                    request_id=request.headers.get("x-request-id"),
+                    request_id=req_id,
                 ),
             )
         path = request.url.path
+        if any(k in _FORBIDDEN_QUERY_CREDS for k in request.query_params):
+            return JSONResponse(
+                status_code=401,
+                content=error_body(
+                    ErrorCode.UNAUTHENTICATED,
+                    "Credentials must not be supplied in URL query parameters.",
+                    request_id=req_id,
+                ),
+                headers={"Cache-Control": "no-store"},
+            )
         if (
             cookies.secure
             and path.startswith("/api/v1/")
@@ -234,7 +259,7 @@ def create_app(
                 content=error_body(
                     ErrorCode.FORBIDDEN,
                     "HTTPS is required for credential-bearing requests.",
-                    request_id=request.headers.get("x-request-id"),
+                    request_id=req_id,
                 ),
                 headers={"Cache-Control": "no-store"},
             )
@@ -249,11 +274,14 @@ def create_app(
                 content=error_body(
                     ErrorCode.FORBIDDEN,
                     "HTTPS is required for credential-bearing requests.",
-                    request_id=request.headers.get("x-request-id"),
+                    request_id=req_id,
                 ),
                 headers={"Cache-Control": "no-store"},
             )
-        if path in ("/api/v1/setup", "/api/v1/auth/login", "/api/v1/auth/logout"):
+        if (
+            path in ("/api/v1/setup", "/api/v1/auth/login", "/api/v1/auth/logout")
+            or path.startswith("/api/v1/agents")
+        ) and request.method in ("POST", "PUT", "PATCH"):
             cl_headers = [
                 v.decode("latin-1").strip()
                 for k, v in request.scope["headers"]
@@ -265,7 +293,7 @@ def create_app(
                     content=error_body(
                         ErrorCode.VALIDATION_FAILED,
                         "Ambiguous Content-Length header.",
-                        request_id=request.headers.get("x-request-id"),
+                        request_id=req_id,
                     ),
                     headers={"Cache-Control": "no-store"},
                 )
@@ -277,7 +305,7 @@ def create_app(
                         content=error_body(
                             ErrorCode.VALIDATION_FAILED,
                             "Invalid Content-Length header.",
-                            request_id=request.headers.get("x-request-id"),
+                            request_id=req_id,
                         ),
                         headers={"Cache-Control": "no-store"},
                     )
@@ -286,8 +314,8 @@ def create_app(
                         status_code=413,
                         content=error_body(
                             ErrorCode.REQUEST_TOO_LARGE,
-                            "Authentication request body is too large.",
-                            request_id=request.headers.get("x-request-id"),
+                            "Request body is too large.",
+                            request_id=req_id,
                         ),
                         headers={"Cache-Control": "no-store"},
                     )
@@ -298,8 +326,8 @@ def create_app(
                     status_code=413,
                     content=error_body(
                         ErrorCode.REQUEST_TOO_LARGE,
-                        "Authentication request body is too large.",
-                        request_id=request.headers.get("x-request-id"),
+                        "Request body is too large.",
+                        request_id=req_id,
                     ),
                     headers={"Cache-Control": "no-store"},
                 )
@@ -315,9 +343,7 @@ def create_app(
     ) -> JSONResponse:
         return JSONResponse(
             status_code=422,
-            content=validation_error_body(
-                exc.errors(), request_id=request.headers.get("x-request-id")
-            ),
+            content=validation_error_body(exc.errors(), request_id=_safe_request_id(request)),
             headers={"Cache-Control": "no-store"},
         )
 
@@ -333,7 +359,7 @@ def create_app(
                 exc.message,
                 details=exc.details,
                 hint=exc.hint,
-                request_id=request.headers.get("x-request-id"),
+                request_id=_safe_request_id(request),
             ),
             headers=hdrs,
         )
@@ -371,6 +397,13 @@ def create_app(
         )
 
     def _require_session(request: Request) -> ref_auth.SessionInfo:
+        has_bearer, _ = extract_bearer_token(request.scope["headers"])
+        if has_bearer:
+            raise AppError(
+                401,
+                ErrorCode.UNAUTHENTICATED,
+                "Bearer credentials are not accepted on human session endpoints.",
+            )
         raw = request.cookies.get(cookies.name)
         if not raw:
             raise AppError(401, ErrorCode.UNAUTHENTICATED, "Authentication required.")
@@ -391,6 +424,13 @@ def create_app(
                 "Ambiguous authentication: provide either a session cookie or a bearer token.",
             )
         if has_bearer:
+            client_key = request.client.host if request.client else "unknown"
+            gwait = global_limiter.consume("__global__")
+            if gwait is not None:
+                raise rate_limited(gwait)
+            bwait = bearer_limiter.consume(client_key)
+            if bwait is not None:
+                raise rate_limited(bwait)
             assert bearer is not None
             found = ref_agents.lookup_credential(
                 engine, bearer, expected_prefix=token_prefix, now=clock()
@@ -408,7 +448,7 @@ def create_app(
                 agent_scopes=found.agent_scopes,
                 credential_scopes=found.credential_scopes,
                 agent_resources=found.agent_resources,
-                sponsor_resources=None,
+                sponsor_resources=found.sponsor_resources,
             )
 
         if mutation:
@@ -421,6 +461,7 @@ def create_app(
             role=info.user.role,
             disabled=info.user.disabled,
             role_scopes=ROLE_SCOPES,
+            resource_grants=info.user.resource_grants,
         )
 
     def require_read_actor(request: Request) -> Actor:
@@ -433,14 +474,16 @@ def create_app(
         require_scopes(actor, ("items:write",))
         return actor
 
-    def require_human_read(request: Request) -> Actor:
+    def require_agents_read(request: Request) -> Actor:
         actor = _resolve_request_actor(request, mutation=False)
         require_human_actor(actor)
+        require_scopes(actor, ("agents:read",))
         return actor
 
-    def require_human_write(request: Request) -> Actor:
+    def require_agents_manage(request: Request) -> Actor:
         actor = _resolve_request_actor(request, mutation=True)
         require_human_actor(actor)
+        require_scopes(actor, ("agents:manage",))
         return actor
 
     @app.get("/healthz")
@@ -565,39 +608,32 @@ def create_app(
         info = _require_session(request)
         return {"user": info.user.as_dict(), "csrf_token": info.csrf_token}
 
-    # --- Human-only agent administration (J2-B) ---
+    # --- Human-only, administratively authorized agent endpoints (J2-B hardened) ---
 
     @app.get("/api/v1/agents")
-    def list_agents(actor: Actor = Depends(require_human_read)) -> dict[str, Any]:
+    def list_agents(actor: Actor = Depends(require_agents_read)) -> dict[str, Any]:
         del actor
         return {"items": ref_agents.list_agents(engine)}
 
     @app.post("/api/v1/agents", status_code=201)
     def register_agent(
         body: RegisterAgentBody,
-        actor: Actor = Depends(require_human_write),
+        actor: Actor = Depends(require_agents_manage),
     ) -> dict[str, Any]:
         req_scopes = frozenset(body.scopes)
-        unknown = sorted(req_scopes - KNOWN_AGENT_SCOPES)
-        if unknown:
+        if not req_scopes.issubset(KNOWN_AGENT_SCOPES):
             raise AppError(
                 422,
                 ErrorCode.VALIDATION_FAILED,
-                "Unknown agent scope requested.",
-                details={"unknown_scopes": unknown},
+                "One or more requested agent scopes are not recognized.",
             )
         req_resources = (
             frozenset(body.resource_grants) if body.resource_grants is not None else None
         )
-        validate_agent_grants_within_sponsor(
-            requested_scopes=req_scopes,
-            requested_resources=req_resources,
-            sponsor_scopes=actor.scopes,
-            sponsor_resources=actor.resource_grants,
-        )
         return ref_agents.register_agent(
             engine,
-            sponsor_id=actor.id,
+            actor_id=actor.id,
+            role_scopes=ROLE_SCOPES,
             name=body.name.strip(),
             description=body.description.strip(),
             scopes=req_scopes,
@@ -607,45 +643,45 @@ def create_app(
     @app.post("/api/v1/agents/{agent_id}/disable")
     def disable_agent(
         agent_id: str,
-        actor: Actor = Depends(require_human_write),
+        actor: Actor = Depends(require_agents_manage),
     ) -> dict[str, str]:
-        del actor
-        ref_agents.set_agent_disabled(engine, agent_id, disabled=True)
+        ref_agents.set_agent_disabled(
+            engine, agent_id, actor_id=actor.id, role_scopes=ROLE_SCOPES, disabled=True
+        )
         return {"status": "disabled"}
 
     @app.post("/api/v1/agents/{agent_id}/enable")
     def enable_agent(
         agent_id: str,
-        actor: Actor = Depends(require_human_write),
+        actor: Actor = Depends(require_agents_manage),
     ) -> dict[str, str]:
-        del actor
-        ref_agents.set_agent_disabled(engine, agent_id, disabled=False)
+        ref_agents.set_agent_disabled(
+            engine, agent_id, actor_id=actor.id, role_scopes=ROLE_SCOPES, disabled=False
+        )
         return {"status": "enabled"}
 
     @app.post("/api/v1/agents/{agent_id}/credentials", status_code=201)
     def issue_agent_credential(
         agent_id: str,
         body: IssueCredentialBody,
-        actor: Actor = Depends(require_human_write),
+        actor: Actor = Depends(require_agents_manage),
     ) -> dict[str, Any]:
         cred_scopes = frozenset(body.scopes) if body.scopes is not None else None
-        if cred_scopes is not None:
-            unknown = sorted(cred_scopes - KNOWN_AGENT_SCOPES)
-            if unknown:
-                raise AppError(
-                    422,
-                    ErrorCode.VALIDATION_FAILED,
-                    "Unknown credential scope requested.",
-                    details={"unknown_scopes": unknown},
-                )
-            validate_agent_grants_within_sponsor(
-                requested_scopes=cred_scopes,
-                requested_resources=None,
-                sponsor_scopes=actor.scopes,
-                sponsor_resources=None,
+        if cred_scopes is not None and not cred_scopes.issubset(KNOWN_AGENT_SCOPES):
+            raise AppError(
+                422,
+                ErrorCode.VALIDATION_FAILED,
+                "One or more requested credential scopes are not recognized.",
             )
         tok, expires_at = ref_agents.issue_credential(
-            engine, agent_id, scopes=cred_scopes, ttl_seconds=body.ttl_seconds, now=clock()
+            engine,
+            agent_id,
+            actor_id=actor.id,
+            role_scopes=ROLE_SCOPES,
+            prefix=token_prefix,
+            scopes=cred_scopes,
+            ttl_seconds=body.ttl_seconds,
+            now=clock(),
         )
         return {
             "credential_id": tok.credential_id,
@@ -658,10 +694,17 @@ def create_app(
     def rotate_agent_credential(
         agent_id: str,
         cred_id: str,
-        actor: Actor = Depends(require_human_write),
+        actor: Actor = Depends(require_agents_manage),
     ) -> dict[str, Any]:
-        del actor
-        tok, expires_at = ref_agents.rotate_credential(engine, agent_id, cred_id, now=clock())
+        tok, expires_at = ref_agents.rotate_credential(
+            engine,
+            agent_id,
+            cred_id,
+            actor_id=actor.id,
+            role_scopes=ROLE_SCOPES,
+            prefix=token_prefix,
+            now=clock(),
+        )
         return {
             "credential_id": tok.credential_id,
             "prefix": tok.prefix,
@@ -673,19 +716,38 @@ def create_app(
     def revoke_agent_credential(
         agent_id: str,
         cred_id: str,
-        actor: Actor = Depends(require_human_write),
+        actor: Actor = Depends(require_agents_manage),
     ) -> dict[str, str]:
-        del actor
-        ref_agents.revoke_credential(engine, agent_id, cred_id, now=clock())
+        ref_agents.revoke_credential(
+            engine,
+            agent_id,
+            cred_id,
+            actor_id=actor.id,
+            role_scopes=ROLE_SCOPES,
+            now=clock(),
+        )
         return {"status": "revoked"}
 
-    # --- Collections & items (resource-filtered before returning) ---
+    # --- Collections & items (filtered at the SQL query boundary) ---
 
     @app.get("/api/v1/collections")
     def list_collections(actor: Actor = Depends(require_read_actor)) -> dict[str, Any]:
-        all_cols = commands.list_collections(engine)
-        visible = [c for c in all_cols if actor.can_access_resource(str(c["id"]))]
-        return {"items": visible}
+        if actor.resource_grants is not None:
+            if not actor.resource_grants:
+                return {"items": []}
+            ids = sorted(actor.resource_grants)
+            placeholders = ", ".join(f":id{i}" for i in range(len(ids)))
+            params = {f"id{i}": v for i, v in enumerate(ids)}
+            with engine.connect() as conn:
+                rows = conn.execute(
+                    text(
+                        f"SELECT id, title, created_at FROM collections "  # noqa: S608
+                        f"WHERE id IN ({placeholders}) ORDER BY created_at, id"
+                    ),
+                    params,
+                ).mappings()
+                return {"items": [dict(r) for r in rows]}
+        return {"items": commands.list_collections(engine)}
 
     @app.post("/api/v1/collections", status_code=201)
     def create_collection(
@@ -704,9 +766,22 @@ def create_app(
 
     @app.get("/api/v1/items")
     def list_items(actor: Actor = Depends(require_read_actor)) -> dict[str, Any]:
-        all_items = commands.list_items(engine)
-        visible = [i for i in all_items if actor.can_access_resource(str(i["collection_id"]))]
-        return {"items": visible}
+        if actor.resource_grants is not None:
+            if not actor.resource_grants:
+                return {"items": []}
+            ids = sorted(actor.resource_grants)
+            placeholders = ", ".join(f":id{i}" for i in range(len(ids)))
+            params = {f"id{i}": v for i, v in enumerate(ids)}
+            with engine.connect() as conn:
+                rows = conn.execute(
+                    text(
+                        "SELECT id, collection_id, name, note, created_at FROM items "  # noqa: S608
+                        f"WHERE collection_id IN ({placeholders}) ORDER BY created_at, id"
+                    ),
+                    params,
+                ).mappings()
+                return {"items": [dict(r) for r in rows]}
+        return {"items": commands.list_items(engine)}
 
     @app.post("/api/v1/items", status_code=201)
     def create_item(

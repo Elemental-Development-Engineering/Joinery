@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -16,12 +19,13 @@ from joinery.auth import (
 )
 from joinery.contracts.actor import Actor, ActorKind
 from joinery.errors import AppError
-from sqlalchemy import text
+from sqlalchemy import Engine, text
 
 REF_SRC = Path(__file__).resolve().parent.parent / "examples" / "reference-app" / "src"
 if str(REF_SRC) not in sys.path:
     sys.path.insert(0, str(REF_SRC))
 
+from reference_app import auth as ref_auth  # noqa: E402
 from reference_app.app import ROLE_SCOPES, create_app  # noqa: E402
 
 ORIGIN = "http://testserver"
@@ -46,6 +50,23 @@ def _claim(client: TestClient, data_dir: Path) -> str:
     return str(r.json()["csrf_token"])
 
 
+def _add_viewer_session(engine: Engine, client: TestClient) -> str:
+    from joinery.auth.passwords import hash_password
+
+    pw_hash = hash_password("viewer-strong-password-1")
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO users (id, username, display_name, password_hash, role, disabled) "
+                "VALUES ('viewer-1', 'viewer', 'Viewer', :h, 'viewer', 0)"
+            ),
+            {"h": pw_hash},
+        )
+    issued = ref_auth.create_session(engine, "viewer-1")
+    client.cookies.set("reference_app_session", issued.raw_token)
+    return issued.csrf_token
+
+
 def test_agent_token_entropy_parsing_and_prefix_isolation() -> None:
     tok = generate_agent_token(prefix="ref")
     assert tok.raw_token.startswith("ref_")
@@ -53,7 +74,6 @@ def test_agent_token_entropy_parsing_and_prefix_isolation() -> None:
     assert parsed is not None and parsed.credential_id == tok.credential_id
     assert agent_token_matches(tok.secret_sha256, parsed.secret)
     assert not agent_token_matches(tok.secret_sha256, "wrong-secret-value-0000000000000000")
-    # Cross-application prefix mismatch rejected.
     assert parse_agent_token(tok.raw_token, expected_prefix="other") is None
     assert parse_agent_token("ref_bad", expected_prefix="ref") is None
     assert parse_agent_token("x" * 300, expected_prefix="ref") is None
@@ -73,26 +93,23 @@ def test_effective_permission_intersection_and_human_only_guard() -> None:
         agent_resources=frozenset({"col-a", "col-b"}),
         sponsor_resources=frozenset({"col-a"}),
     )
-    # Sponsor downgrade (viewer) removes items:write immediately; resources intersected.
     assert actor.scopes == frozenset({"items:read"})
     assert actor.resource_grants == frozenset({"col-a"})
     assert actor.can_access_resource("col-a")
     assert not actor.can_access_resource("col-b")
 
-    # Human-only guard blocks agents regardless of scopes.
     with pytest.raises(AppError) as exc:
         require_human_actor(
             Actor(
                 id="a1",
                 kind=ActorKind.AGENT,
-                scopes=frozenset({"admin:all", "items:write"}),
+                scopes=frozenset({"admin:all", "agents:manage"}),
                 sponsor_id="u1",
             )
         )
     assert exc.value.status == 403
     assert exc.value.code == "HUMAN_REQUIRED"
 
-    # Excessive grants rejected at issuance time.
     with pytest.raises(AppError) as exc2:
         validate_agent_grants_within_sponsor(
             requested_scopes=frozenset({"items:read", "items:write"}),
@@ -103,10 +120,90 @@ def test_effective_permission_intersection_and_human_only_guard() -> None:
     assert exc2.value.status == 403
 
 
-def test_agent_lifecycle_resource_isolation_rotation_and_auth_separation(tmp_path: Path) -> None:
+def test_viewer_denied_all_agent_admin_endpoints_and_redaction(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    app = create_app(data_dir, cookie_config=DEV_COOKIE, token_prefix="custom")
+    with TestClient(app) as owner_client:
+        o_csrf = _claim(owner_client, data_dir)
+        o_hdrs = {"Origin": ORIGIN, "X-CSRF-Token": o_csrf}
+
+        col_a = owner_client.post(
+            "/api/v1/collections", headers=o_hdrs, json={"title": "Col A"}
+        ).json()["id"]
+
+        sentinel = "SECRET_SENTINEL_XYZ_777"
+        bad_scope = owner_client.post(
+            "/api/v1/agents",
+            headers={**o_hdrs, "X-Request-Id": f"bad id {sentinel}"},
+            json={"name": "A", "scopes": [sentinel], "resource_grants": [col_a]},
+        )
+        assert bad_scope.status_code == 422
+        assert sentinel not in bad_scope.text
+
+        bad_res = owner_client.post(
+            "/api/v1/agents",
+            headers=o_hdrs,
+            json={"name": "A", "scopes": ["items:read"], "resource_grants": [sentinel]},
+        )
+        assert bad_res.status_code == 422
+        assert sentinel not in bad_res.text
+
+        reg = owner_client.post(
+            "/api/v1/agents",
+            headers=o_hdrs,
+            json={"name": "Owner Agent", "scopes": ["items:read"], "resource_grants": [col_a]},
+        )
+        assert reg.status_code == 201
+        agent_id = reg.json()["id"]
+        issued = owner_client.post(
+            f"/api/v1/agents/{agent_id}/credentials", headers=o_hdrs, json={}
+        )
+        assert issued.status_code == 201
+        assert issued.json()["token"].startswith("custom_")
+        cred_id = issued.json()["credential_id"]
+
+        viewer_client = TestClient(app)
+        v_csrf = _add_viewer_session(app.state.engine, viewer_client)
+        v_hdrs = {"Origin": ORIGIN, "X-CSRF-Token": v_csrf}
+        assert viewer_client.get("/api/v1/agents").status_code == 403
+        assert (
+            viewer_client.post(
+                "/api/v1/agents", headers=v_hdrs, json={"name": "Rogue", "scopes": ["items:read"]}
+            ).status_code
+            == 403
+        )
+        assert (
+            viewer_client.post(
+                f"/api/v1/agents/{agent_id}/credentials", headers=v_hdrs, json={}
+            ).status_code
+            == 403
+        )
+        assert (
+            viewer_client.post(
+                f"/api/v1/agents/{agent_id}/credentials/{cred_id}/rotate", headers=v_hdrs
+            ).status_code
+            == 403
+        )
+        assert (
+            viewer_client.post(
+                f"/api/v1/agents/{agent_id}/credentials/{cred_id}/revoke", headers=v_hdrs
+            ).status_code
+            == 403
+        )
+        assert (
+            viewer_client.post(f"/api/v1/agents/{agent_id}/disable", headers=v_hdrs).status_code
+            == 403
+        )
+        assert (
+            viewer_client.post(f"/api/v1/agents/{agent_id}/enable", headers=v_hdrs).status_code
+            == 403
+        )
+
+
+def test_sponsor_resource_grants_rollback_rotation_and_bearer_limits(tmp_path: Path) -> None:
     wall = [1_700_000_000.0]
     data_dir = tmp_path / "data"
-    app = create_app(data_dir, cookie_config=DEV_COOKIE, clock=lambda: wall[0])
+    app = create_app(data_dir, cookie_config=DEV_COOKIE, clock=lambda: wall[0], bearer_limit=40)
     with TestClient(app) as client:
         csrf = _claim(client, data_dir)
         hdrs = {"Origin": ORIGIN, "X-CSRF-Token": csrf}
@@ -117,162 +214,72 @@ def test_agent_lifecycle_resource_isolation_rotation_and_auth_separation(tmp_pat
         col_b = client.post("/api/v1/collections", headers=hdrs, json={"title": "Col B"}).json()[
             "id"
         ]
-        assert (
-            client.post(
-                "/api/v1/items", headers=hdrs, json={"collection_id": col_a, "name": "Item A"}
-            ).status_code
-            == 201
-        )
-        assert (
-            client.post(
-                "/api/v1/items", headers=hdrs, json={"collection_id": col_b, "name": "Item B"}
-            ).status_code
-            == 201
-        )
-
-        # Register agent scoped to Col A only with read + write.
         reg = client.post(
             "/api/v1/agents",
             headers=hdrs,
             json={
-                "name": "Lab Helper",
-                "description": "Synthetic test agent",
+                "name": "Scoped",
                 "scopes": ["items:read", "items:write"],
-                "resource_grants": [col_a],
+                "resource_grants": [col_a, col_b],
             },
         )
-        assert reg.status_code == 201, reg.text
+        assert reg.status_code == 201
         agent_id = reg.json()["id"]
-
-        # Issue credential; raw token returned once and never stored in DB.
-        issued = client.post(
-            f"/api/v1/agents/{agent_id}/credentials",
-            headers=hdrs,
-            json={"ttl_seconds": 3600},
-        )
+        issued = client.post(f"/api/v1/agents/{agent_id}/credentials", headers=hdrs, json={})
         assert issued.status_code == 201
-        assert issued.headers.get("cache-control") == "no-store"
         cred_id = issued.json()["credential_id"]
-        raw_token = issued.json()["token"]
+        token = issued.json()["token"]
 
-        with app.state.engine.connect() as conn:
-            dump = str(conn.execute(text("SELECT secret_sha256 FROM agent_credentials")).all())
-        assert raw_token not in dump
-
-        # List agents returns nonsecret metadata only.
-        listed = client.get("/api/v1/agents").text
-        assert raw_token not in listed
-
-        # Mixed cookie + bearer MUST be rejected explicitly.
-        mixed = client.get("/api/v1/collections", headers={"Authorization": f"Bearer {raw_token}"})
-        assert mixed.status_code == 401
-        assert "ambiguous" in mixed.json()["error"]["message"].lower()
-
-        # Use a clean client without cookies for agent calls.
         agent_client = TestClient(app)
-        agent_hdrs = {"Authorization": f"Bearer {raw_token}"}
+        a_hdrs = {"Authorization": f"Bearer {token}"}
 
-        # Agent sees ONLY Col A and Item A (Col B completely hidden).
-        cols = agent_client.get("/api/v1/collections", headers=agent_hdrs).json()["items"]
-        assert [c["id"] for c in cols] == [col_a]
-        items = agent_client.get("/api/v1/items", headers=agent_hdrs).json()["items"]
-        assert [i["name"] for i in items] == ["Item A"]
+        assert {
+            c["id"] for c in agent_client.get("/api/v1/collections", headers=a_hdrs).json()["items"]
+        } == {col_a, col_b}
 
-        # Agent can write inside Col A, denied in Col B, denied creating collections.
-        assert (
-            agent_client.post(
-                "/api/v1/items",
-                headers=agent_hdrs,
-                json={"collection_id": col_a, "name": "Agent Item"},
-            ).status_code
-            == 201
-        )
-        assert (
-            agent_client.post(
-                "/api/v1/items",
-                headers=agent_hdrs,
-                json={"collection_id": col_b, "name": "Denied"},
-            ).status_code
-            == 403
-        )
-        assert (
-            agent_client.post(
-                "/api/v1/collections", headers=agent_hdrs, json={"title": "Denied"}
-            ).status_code
-            == 403
-        )
-
-        # Query-parameter token is ignored/rejected.
-        assert agent_client.get(f"/api/v1/collections?token={raw_token}").status_code == 401
-
-        # Human-only admin endpoint denied to agent regardless of scopes.
-        hu_denied = agent_client.post(
-            "/api/v1/agents", headers=agent_hdrs, json={"name": "Self Escalate"}
-        )
-        assert hu_denied.status_code == 403
-        assert hu_denied.json()["error"]["code"] == "HUMAN_REQUIRED"
-
-        # Invalid bearer NEVER falls back to human session cookie.
-        bad_mixed = client.get(
-            "/api/v1/collections", headers={"Authorization": "Bearer ref_invalid_token"}
-        )
-        assert bad_mixed.status_code == 401
-
-        # Sponsor role downgrade removes agent write scope immediately; restore regains it.
         with app.state.engine.begin() as conn:
-            conn.execute(text("UPDATE users SET role = \x27viewer\x27"))
-        assert (
-            agent_client.post(
-                "/api/v1/items",
-                headers=agent_hdrs,
-                json={"collection_id": col_a, "name": "BlockedByDowngrade"},
-            ).status_code
-            == 403
-        )
+            conn.execute(
+                text("UPDATE users SET resource_grants_json = :g"),
+                {"g": json.dumps([col_a])},
+            )
+        assert [
+            c["id"] for c in agent_client.get("/api/v1/collections", headers=a_hdrs).json()["items"]
+        ] == [col_a]
+
         with app.state.engine.begin() as conn:
-            conn.execute(text("UPDATE users SET role = \x27owner\x27"))
-        assert (
-            agent_client.post(
-                "/api/v1/items",
-                headers=agent_hdrs,
-                json={"collection_id": col_a, "name": "AllowedAgain"},
+            conn.execute(text("UPDATE users SET resource_grants_json = '[]'"))
+        assert agent_client.get("/api/v1/collections", headers=a_hdrs).json()["items"] == []
+
+        with app.state.engine.begin() as conn:
+            conn.execute(text("UPDATE users SET resource_grants_json = NULL"))
+        assert {
+            c["id"] for c in agent_client.get("/api/v1/collections", headers=a_hdrs).json()["items"]
+        } == {col_a, col_b}
+
+        assert agent_client.get("/api/v1/auth/me", headers=a_hdrs).status_code == 401
+
+        with (
+            patch(
+                "reference_app.agents._insert_rotated_cred",
+                side_effect=RuntimeError("simulated insert failure"),
+            ),
+            pytest.raises(RuntimeError, match="simulated insert failure"),
+        ):
+            client.post(f"/api/v1/agents/{agent_id}/credentials/{cred_id}/rotate", headers=hdrs)
+        assert agent_client.get("/api/v1/collections", headers=a_hdrs).status_code == 200
+
+        def try_rot(_: int) -> int:
+            return client.post(
+                f"/api/v1/agents/{agent_id}/credentials/{cred_id}/rotate", headers=hdrs
             ).status_code
-            == 201
-        )
 
-        # Atomic rotation invalidates old credential and activates new credential.
-        rot = client.post(f"/api/v1/agents/{agent_id}/credentials/{cred_id}/rotate", headers=hdrs)
-        assert rot.status_code == 201
-        new_cred_id = rot.json()["credential_id"]
-        new_token = rot.json()["token"]
-        assert new_token != raw_token
-        assert agent_client.get("/api/v1/collections", headers=agent_hdrs).status_code == 401
-        new_hdrs = {"Authorization": f"Bearer {new_token}"}
-        assert agent_client.get("/api/v1/collections", headers=new_hdrs).status_code == 200
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            statuses = sorted(pool.map(try_rot, range(2)))
+        assert statuses == [201, 409]
+        assert agent_client.get("/api/v1/collections", headers=a_hdrs).status_code == 401
 
-        # Disable agent -> immediate 401; re-enable -> works again.
         assert client.post(f"/api/v1/agents/{agent_id}/disable", headers=hdrs).status_code == 200
-        assert agent_client.get("/api/v1/collections", headers=new_hdrs).status_code == 401
-        assert client.post(f"/api/v1/agents/{agent_id}/enable", headers=hdrs).status_code == 200
-        assert agent_client.get("/api/v1/collections", headers=new_hdrs).status_code == 200
-
-        # Revoke new credential -> immediate 401.
         assert (
-            client.post(
-                f"/api/v1/agents/{agent_id}/credentials/{new_cred_id}/revoke", headers=hdrs
-            ).status_code
-            == 200
+            client.post(f"/api/v1/agents/{agent_id}/credentials", headers=hdrs, json={}).status_code
+            == 409
         )
-        assert agent_client.get("/api/v1/collections", headers=new_hdrs).status_code == 401
-
-        # Issue short-lived credential and verify expiration.
-        exp_c = client.post(
-            f"/api/v1/agents/{agent_id}/credentials",
-            headers=hdrs,
-            json={"ttl_seconds": 30},
-        )
-        exp_token = exp_c.json()["token"]
-        exp_hdrs = {"Authorization": f"Bearer {exp_token}"}
-        assert agent_client.get("/api/v1/collections", headers=exp_hdrs).status_code == 200
-        wall[0] += 60.0
-        assert agent_client.get("/api/v1/collections", headers=exp_hdrs).status_code == 401

@@ -1,4 +1,4 @@
-"""Add app-owned sponsored agent identity tables (agents, agent_credentials)."""
+"""Add app-owned agent identity tables and human resource grants."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ depends_on = None
 
 
 def upgrade() -> None:
+    op.execute("ALTER TABLE users ADD COLUMN resource_grants_json TEXT")
     op.execute(
         """
         CREATE TABLE IF NOT EXISTS agents (

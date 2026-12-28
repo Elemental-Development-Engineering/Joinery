@@ -56,6 +56,7 @@ from . import auth as ref_auth
 from . import capabilities as ref_caps
 from . import command_store as ref_cmd_store
 from . import proposal_store as ref_proposals
+from . import search_store as ref_search
 
 _SRC_ROOT = Path(__file__).resolve().parent.parent
 APP_ROOT = _SRC_ROOT if (_SRC_ROOT / "migrations").is_dir() else _SRC_ROOT.parent
@@ -230,6 +231,7 @@ def create_app(
     global_limiter = SlidingWindowLimiter(global_auth_limit, 60.0, clock=mono_clock)
     proposals_store = ref_proposals.SqliteProposalStore()
     review_policy = ref_proposals.ReferenceReviewPolicy()
+    search_indexer = ref_search.SqliteFtsSearchIndexer()
     proposal_service = ProposalService(
         engine,
         store=proposals_store,
@@ -237,6 +239,7 @@ def create_app(
         audit_store=ref_cmd_store.SqliteAuditStore(),
         idempotency_store=ref_cmd_store.SqliteIdempotencyStore(),
         review_policy=review_policy,
+        search_indexer=search_indexer,
         allow_human_self_review=False,
         clock=clock,
     )
@@ -246,6 +249,7 @@ def create_app(
         audit_store=ref_cmd_store.SqliteAuditStore(),
         idempotency_store=ref_cmd_store.SqliteIdempotencyStore(),
         review_policy=review_policy,  # type: ignore[arg-type]
+        search_indexer=search_indexer,
         proposal_filer=ref_proposals.PipelineProposalFiler(proposals_store),
         clock=clock,
     )
@@ -907,6 +911,26 @@ def create_app(
             include_human_only=(actor.kind == ActorKind.USER),
             actor_scopes=actor.scopes,
         )
+
+    @app.get("/api/v1/search")
+    def search(
+        q: str = "",
+        entity_type: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        actor: Actor = Depends(require_read_actor),
+    ) -> dict[str, Any]:
+        handler = app_registry.get("search.query").query_handler
+        assert handler is not None
+        res: dict[str, Any] = handler(
+            engine, actor, q=q, entity_type=entity_type, limit=limit, offset=offset
+        )
+        return res
+
+    @app.post("/api/v1/search/rebuild")
+    def rebuild_search(actor: Actor = Depends(require_agents_manage)) -> dict[str, int]:
+        del actor
+        return ref_search.rebuild_search_index(engine)
 
     @app.get("/api/v1/audit")
     def get_audit(

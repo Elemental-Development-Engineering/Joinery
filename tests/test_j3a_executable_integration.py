@@ -57,6 +57,7 @@ def test_all_seven_capabilities_have_executable_bindings_and_match_metadata() ->
         "items.create",
         "items.update",
         "proposals.approve",
+        "search.query",
     }
     for spec in specs:
         assert (

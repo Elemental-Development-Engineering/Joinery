@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Engine, text
 
 from . import commands
+from . import search_store as ref_search
 
 
 class EmptyInput(BaseModel):
@@ -74,6 +75,30 @@ class ApproveProposalIn(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     proposal_id: str = Field(min_length=1, max_length=64)
     rationale: str = Field(default="", max_length=500)
+
+
+class SearchQueryIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    q: str = Field(default="", max_length=256)
+    entity_type: str | None = Field(default=None, max_length=32)
+    limit: int = Field(default=20, ge=1, le=100)
+    offset: int = Field(default=0, ge=0)
+
+
+class SearchHitOut(BaseModel):
+    entity_type: str
+    entity_id: str
+    resource_id: str
+    title: str
+    snippet: str
+    score: float | None = None
+
+
+class SearchResultOut(BaseModel):
+    query: str
+    limit: int
+    offset: int
+    items: list[SearchHitOut]
 
 
 class ProposalReceiptOut(BaseModel):
@@ -272,6 +297,21 @@ def build_application_registry() -> ApplicationRegistry:
             supports_idempotency=False,
             supports_dry_run=False,
             lifecycle_handler=_approve_lifecycle,
+        )
+    )
+    reg.register(
+        OperationSpec(
+            operation="search.query",
+            version=1,
+            title="Search collections and items",
+            description="Authorization-aware SQLite FTS5 literal search.",
+            input_model=SearchQueryIn,
+            output_model=SearchResultOut,
+            read_only=True,
+            required_scopes=("items:read",),
+            supports_idempotency=False,
+            supports_dry_run=False,
+            query_handler=ref_search.search_documents,
         )
     )
     return reg

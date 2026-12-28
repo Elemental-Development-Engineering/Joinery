@@ -55,3 +55,6 @@ Follows the phased dependency gates from discovery (`J0`) through two-consumer s
 - **S0–S2 — Slipcase adoption:** Fresh baseline acceptance, incremental compatibility-preserving PRs (`S1-A`..`S1-D`), synthetic pre-adoption archive restore + rollback drill, API/MCP/CLI parity gate.
 - **C0–C3 — Corkboard:** Product spec & ACL design (`C0`), core boards/pins/memberships/tags/favorites/inbox + local media (`C1`), agent tools + safe URL fetch + curation/proposals (`C2`), restore/export round-trip + perf/a11y/security hardening (`C3`).
 - **J7 — Two-consumer stabilization:** Freeze/internalize unused abstractions, document extension recipes for future **Docket** and **Homestead** (out of V1 scope).
+
+- **J3-A — Shared application contracts (merged to `main` @ `984c7bc`).**
+- **J3-B — Authorization-aware SQLite FTS5 search (in review, PR #9).**

@@ -78,11 +78,14 @@ test "$PROP_CODE" = "202"
 PID="$(echo "$PROP_RES" | head -n1 | python3 -c 'import sys,json; print(json.load(sys.stdin)["proposal_id"])')"
 curl -sf -H "Authorization: Bearer ${AGENT_TOK}" "${ORIGIN}/api/v1/collections" | grep -q 'Smoke Renamed'
 
+# Search shows pre-approval content while proposal is pending!
+curl -sf -H "Authorization: Bearer ${AGENT_TOK}" "${ORIGIN}/api/v1/search?q=Renamed" | grep -q "Smoke Renamed"
 # Owner approves proposal -> canonical title updated & revision -> 3!
 curl -sf -b "$COOKIE_JAR" -X POST "${ORIGIN}/api/v1/proposals/${PID}/approve" \
   -H "Origin: ${ORIGIN}" -H "X-CSRF-Token: ${CSRF}" -H "Content-Type: application/json" \
   -d '{"rationale":"Smoke approved"}' | grep -q '"status":"APPROVED"'
 curl -sf -H "Authorization: Bearer ${AGENT_TOK}" "${ORIGIN}/api/v1/collections" | grep -q 'Agent Approved Title'
+curl -sf -H "Authorization: Bearer ${AGENT_TOK}" "${ORIGIN}/api/v1/search?q=Approved" | grep -q 'Agent Approved Title'
 curl -sf -b "$COOKIE_JAR" "${ORIGIN}/api/v1/audit" | grep -q "$PID"
 
 if timeout 30 docker run --rm --name "$C2" -v "${VOL}:/data" -e "JOINERY_ALLOW_INSECURE_HTTP=true" "$IMAGE" >"$C2_LOG" 2>&1; then

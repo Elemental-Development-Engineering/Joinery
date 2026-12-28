@@ -19,53 +19,62 @@ trap cleanup EXIT
 docker build -f examples/reference-app/Dockerfile -t "$IMAGE" .
 docker volume create "$VOL" >/dev/null
 
-# Start primary instance (loopback-only host bind)
 docker run -d --name "$C1" \
   -p "127.0.0.1:${PORT}:8080" \
   -v "${VOL}:/data" \
   -e "JOINERY_ALLOW_INSECURE_HTTP=true" \
   "$IMAGE" >/dev/null
 
+ORIGIN="http://127.0.0.1:${PORT}"
 for i in $(seq 1 30); do
-  if curl -sf "http://127.0.0.1:${PORT}/readyz" >/dev/null 2>&1; then
-    break
-  fi
+  if curl -sf "${ORIGIN}/readyz" >/dev/null 2>&1; then break; fi
   sleep 0.5
 done
-curl -sf "http://127.0.0.1:${PORT}/readyz" | grep -q "\"status\":\"ready\""
-curl -sf "http://127.0.0.1:${PORT}/api/v1/setup" | grep -q "\"setup_required\":true"
+curl -sf "${ORIGIN}/readyz" | grep -q '"status":"ready"'
 
-# Read one-time setup code from private handoff file inside container and claim owner
-CODE="$(docker exec "$C1" cat /data/locks/setup-code.txt | tr -d "\r\n")"
-ORIGIN="http://127.0.0.1:${PORT}"
+CODE="$(docker exec "$C1" cat /data/locks/setup-code.txt | tr -d '\r\n')"
 CSRF="$(curl -sf -c "$COOKIE_JAR" -X POST "${ORIGIN}/api/v1/setup" \
-  -H "Origin: ${ORIGIN}" \
-  -H "Content-Type: application/json" \
+  -H "Origin: ${ORIGIN}" -H "Content-Type: application/json" \
   -d "{\"setup_code\":\"${CODE}\",\"username\":\"smokeadmin\",\"display_name\":\"Smoke Owner\",\"password\":\"a-very-strong-smoke-pass\"}" \
-  | python3 -c "import sys,json; print(json.load(sys.stdin)[\"csrf_token\"])")"
+  | python3 -c 'import sys,json; print(json.load(sys.stdin)["csrf_token"])')"
 
-# Create synthetic collection via cookie + CSRF
 CID="$(curl -sf -b "$COOKIE_JAR" -X POST "${ORIGIN}/api/v1/collections" \
-  -H "Origin: ${ORIGIN}" \
-  -H "X-CSRF-Token: ${CSRF}" \
-  -H "Content-Type: application/json" \
-  -d "{\"title\":\"Smoke Collection\"}" | python3 -c "import sys,json; print(json.load(sys.stdin)[\"id\"])")"
+  -H "Origin: ${ORIGIN}" -H "X-CSRF-Token: ${CSRF}" -H "Content-Type: application/json" \
+  -d '{"title":"Smoke Collection"}' | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')"
 
-# Second container against same volume MUST fail InstanceLock (bounded timeout)
-if timeout 30 docker run --rm --name "$C2" -v "${VOL}:/data" "$IMAGE" >"$C2_LOG" 2>&1; then
+AID="$(curl -sf -b "$COOKIE_JAR" -X POST "${ORIGIN}/api/v1/agents" \
+  -H "Origin: ${ORIGIN}" -H "X-CSRF-Token: ${CSRF}" -H "Content-Type: application/json" \
+  -d "{\"name\":\"Smoke Agent\",\"scopes\":[\"items:read\"],\"resource_grants\":[\"${CID}\"]}" \
+  | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')"
+CRED_JSON="$(curl -sf -b "$COOKIE_JAR" -X POST "${ORIGIN}/api/v1/agents/${AID}/credentials" \
+  -H "Origin: ${ORIGIN}" -H "X-CSRF-Token: ${CSRF}" -H "Content-Type: application/json" \
+  -d '{}')"
+CRED_ID="$(echo "$CRED_JSON" | python3 -c 'import sys,json; print(json.load(sys.stdin)["credential_id"])')"
+AGENT_TOK="$(echo "$CRED_JSON" | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])')"
+
+curl -sf -H "Authorization: Bearer ${AGENT_TOK}" "${ORIGIN}/api/v1/collections" | grep -q "$CID"
+WRITE_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${ORIGIN}/api/v1/items" \
+  -H "Authorization: Bearer ${AGENT_TOK}" -H "Content-Type: application/json" \
+  -d "{\"collection_id\":\"${CID}\",\"name\":\"Denied\"}")"
+test "$WRITE_CODE" = "403"
+
+if timeout 30 docker run --rm --name "$C2" -v "${VOL}:/data" -e "JOINERY_ALLOW_INSECURE_HTTP=true" "$IMAGE" >"$C2_LOG" 2>&1; then
   echo "ERROR: second container unexpectedly started on locked data volume"
   exit 1
 fi
-grep -qi "InstanceInUse\|already locked" "$C2_LOG"
+grep -qi 'InstanceInUse\|already locked' "$C2_LOG"
 
-# Restart primary container and verify session + collection persistence
 docker restart "$C1" >/dev/null
 for i in $(seq 1 30); do
-  if curl -sf "${ORIGIN}/readyz" >/dev/null 2>&1; then
-    break
-  fi
+  if curl -sf "${ORIGIN}/readyz" >/dev/null 2>&1; then break; fi
   sleep 0.5
 done
 curl -sf -b "$COOKIE_JAR" "${ORIGIN}/api/v1/collections" | grep -q "$CID"
+curl -sf -H "Authorization: Bearer ${AGENT_TOK}" "${ORIGIN}/api/v1/collections" | grep -q "$CID"
 
-echo "CONTAINER_SMOKE_OK image=${IMAGE} port=${PORT} collection=${CID}"
+curl -sf -b "$COOKIE_JAR" -X POST "${ORIGIN}/api/v1/agents/${AID}/credentials/${CRED_ID}/revoke" \
+  -H "Origin: ${ORIGIN}" -H "X-CSRF-Token: ${CSRF}" >/dev/null
+REV_CODE="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${AGENT_TOK}" "${ORIGIN}/api/v1/collections")"
+test "$REV_CODE" = "401"
+
+echo "CONTAINER_SMOKE_OK image=${IMAGE} port=${PORT} collection=${CID} agent=${AID}"

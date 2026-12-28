@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 import uuid
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ class UserRow:
     display_name: str
     role: str
     disabled: bool
+    resource_grants: frozenset[str] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -168,7 +170,8 @@ def lookup_session(
             conn.execute(
                 text(
                     "SELECT s.id AS sid, s.token_sha256, s.csrf_token, s.expires_at, s.revoked_at, "
-                    "u.id AS uid, u.username, u.display_name, u.role, u.disabled "
+                    "u.id AS uid, u.username, u.display_name, u.role, u.disabled, "
+                    "u.resource_grants_json "
                     "FROM user_sessions s JOIN users u ON u.id = s.user_id "
                     "WHERE s.token_sha256 = :tok"
                 ),
@@ -189,6 +192,11 @@ def lookup_session(
         display_name=str(row["display_name"]),
         role=str(row["role"]),
         disabled=False,
+        resource_grants=(
+            frozenset(str(x) for x in json.loads(row["resource_grants_json"]))
+            if row["resource_grants_json"] is not None
+            else None
+        ),
     )
     return SessionInfo(
         session_id=str(row["sid"]),

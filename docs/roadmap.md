@@ -23,8 +23,8 @@ Follows the phased dependency gates from discovery (`J0`) through two-consumer s
 
 ### J2 — Identity, command pipeline, proposals & audit (4 vertical slices)
 
-- **J2-A — Human identity & authentication (next PR):** single-use expiring owner setup/claim, Argon2id password hashing, login/logout, server-side sessions with expiration/revocation/fixation prevention, cookie security, CSRF protection, trusted Host/Origin/proxy validation, bounded rate limiting, human `Actor` resolution; replaces J1 bearer token in reference app.
-- **J2-B — Sponsored agent identity & authorization (depends on J2-A):** agent registration, human sponsorship, scoped bearer tokens (CSPRNG + SHA-256), expiration, rotation, revocation, effective permission intersection, app-owned resource ACLs.
+- **J2-A — Human identity & authentication (merged to `main` @ `8bdf334`):** single-use expiring owner setup/claim, Argon2id password hashing, login/logout, server-side sessions with expiration/revocation/fixation prevention, cookie security, CSRF protection, trusted Host/Origin/proxy validation, bounded rate limiting, human `Actor` resolution; replaces J1 bearer token in reference app.
+- **J2-B — Sponsored agent identity & authorization (in review, PR #5):** agent registration, human sponsorship, scoped bearer tokens (CSPRNG + SHA-256), expiration, rotation, revocation, effective permission intersection, app-owned resource ACLs.
 - **J2-C — Transactional command pipeline (depends on J2-B):** shared command boundary, authz, idempotency, optimistic concurrency, domain validation, dry-run, rollback, review hooks, audit & search-index hooks.
 - **J2-D — Human proposals & review (depends on J2-C):** typed proposals, submission, approve/reject/withdraw, stale revision check, submitter revalidation, reviewer authz, atomic apply, no agent self-approval.
 - Owner claim, private bootstrap, Argon2id sessions, CSRF, host/origin/proxy validation, rate limits, scoped agent tokens with sponsor intersection, `ActorResolver`.

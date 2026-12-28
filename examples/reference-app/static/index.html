@@ -6,20 +6,22 @@
     <title>Joinery Reference App</title>
     <style>
       body { font-family: system-ui, sans-serif; margin: 2rem; color: #1b241a; background: #f6f7f5; }
-      main { max-width: 48rem; margin: 0 auto; background: #fff; padding: 1.5rem; border: 1px solid #d5dbd3; border-radius: 8px; }
+      main { max-width: 52rem; margin: 0 auto; background: #fff; padding: 1.5rem; border: 1px solid #d5dbd3; border-radius: 8px; }
       h1 { color: #344532; margin-top: 0; }
-      .row { display: flex; gap: 0.5rem; margin: 0.5rem 0; flex-wrap: wrap; }
+      .row { display: flex; gap: 0.5rem; margin: 0.5rem 0; flex-wrap: wrap; align-items: center; }
       input { padding: 0.4rem 0.6rem; border: 1px solid #b8c2b5; border-radius: 4px; }
-      button { padding: 0.4rem 0.8rem; background: #344532; color: #fff; border: 0; border-radius: 4px; cursor: pointer; }
+      button { padding: 0.35rem 0.7rem; background: #344532; color: #fff; border: 0; border-radius: 4px; cursor: pointer; }
       pre { background: #eef1ec; padding: 0.75rem; border-radius: 4px; overflow-x: auto; }
+      .secret-box { background: #fff6dc; border: 1px solid #d5b453; padding: 0.75rem; border-radius: 4px; margin: 0.75rem 0; }
       .hidden { display: none; }
     </style>
   </head>
   <body>
     <main>
       <h1>Joinery Reference App</h1>
-      <p>Synthetic collection/item service using <code>joinery.auth</code> human sessions. No external scripts or telemetry.</p>
+      <p>Synthetic collection/item and sponsored-agent service. No external scripts or telemetry.</p>
       <pre id="status">Loading status...</pre>
+
       <section id="setup-panel" class="hidden">
         <h2>First-run owner setup</h2>
         <div class="row">
@@ -30,6 +32,7 @@
           <button id="setup-btn">Claim owner</button>
         </div>
       </section>
+
       <section id="login-panel" class="hidden">
         <h2>Sign in</h2>
         <div class="row">
@@ -38,6 +41,7 @@
           <button id="login-btn">Sign in</button>
         </div>
       </section>
+
       <section id="app-panel" class="hidden">
         <div class="row">
           <span id="whoami"></span>
@@ -51,41 +55,124 @@
         <ul id="collections"></ul>
         <h2>Items</h2>
         <ul id="items"></ul>
+
+        <h2>Sponsored Agents (owner only)</h2>
+        <div id="token-banner" class="secret-box hidden">
+          <strong>One-time bearer credential (copy now; not stored in browser):</strong>
+          <pre id="token-value"></pre>
+          <button id="dismiss-token">Dismiss</button>
+        </div>
+        <div class="row">
+          <input id="agent-name" type="text" placeholder="Agent name" />
+          <label><input id="scope-read" type="checkbox" checked /> items:read</label>
+          <label><input id="scope-write" type="checkbox" /> items:write</label>
+          <button id="add-agent">Register agent</button>
+        </div>
+        <div id="agent-col-grants" class="row"></div>
+        <ul id="agents"></ul>
       </section>
     </main>
     <script>
       let csrfToken = "";
       const statusEl = document.getElementById("status");
       const show = (id, on) => document.getElementById(id).classList.toggle("hidden", !on);
+      function clearTokenBanner() {
+        document.getElementById("token-value").textContent = "";
+        show("token-banner", false);
+      }
+      function showOneTimeToken(tok) {
+        document.getElementById("token-value").textContent = tok;
+        show("token-banner", true);
+      }
       async function loadData() {
-        const [cRes, iRes] = await Promise.all([fetch("/api/v1/collections"), fetch("/api/v1/items")]);
+        const [cRes, iRes, aRes] = await Promise.all([
+          fetch("/api/v1/collections"),
+          fetch("/api/v1/items"),
+          fetch("/api/v1/agents"),
+        ]);
         if (!cRes.ok || !iRes.ok) { statusEl.textContent = "Failed to load data."; return; }
         const cols = (await cRes.json()).items || [];
         const items = (await iRes.json()).items || [];
-        const colsEl = document.getElementById("collections"); colsEl.innerHTML = "";
-        for (const c of cols) { const li = document.createElement("li"); li.textContent = c.title + " (" + c.id + ")"; colsEl.appendChild(li); }
-        const itemsEl = document.getElementById("items"); itemsEl.innerHTML = "";
-        for (const it of items) { const li = document.createElement("li"); li.textContent = it.name + " [" + it.collection_id + "]"; itemsEl.appendChild(li); }
+        const colsEl = document.getElementById("collections"); colsEl.textContent = "";
+        const grantsEl = document.getElementById("agent-col-grants"); grantsEl.textContent = "";
+        for (const c of cols) {
+          const li = document.createElement("li"); li.textContent = c.title + " (" + c.id + ")"; colsEl.appendChild(li);
+          const lbl = document.createElement("label");
+          const cb = document.createElement("input"); cb.type = "checkbox"; cb.className = "grant-cb"; cb.value = c.id;
+          lbl.appendChild(cb); lbl.appendChild(document.createTextNode(" " + c.title)); grantsEl.appendChild(lbl);
+        }
+        const itemsEl = document.getElementById("items"); itemsEl.textContent = "";
+        for (const it of items) {
+          const li = document.createElement("li"); li.textContent = it.name + " [" + it.collection_id + "]"; itemsEl.appendChild(li);
+        }
+        const agentsEl = document.getElementById("agents"); agentsEl.textContent = "";
+        if (aRes.ok) {
+          const agents = (await aRes.json()).items || [];
+          for (const a of agents) {
+            const li = document.createElement("li");
+            li.appendChild(document.createTextNode(a.name + " (" + (a.disabled ? "disabled" : "active") + ") "));
+            const issueBtn = document.createElement("button"); issueBtn.textContent = "Issue token";
+            issueBtn.addEventListener("click", async () => {
+              const r = await fetch("/api/v1/agents/" + encodeURIComponent(a.id) + "/credentials", {
+                method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken }, body: JSON.stringify({}),
+              });
+              if (r.ok) { showOneTimeToken((await r.json()).token); await loadData(); }
+            });
+            li.appendChild(issueBtn);
+            const togBtn = document.createElement("button"); togBtn.textContent = a.disabled ? "Enable" : "Disable";
+            togBtn.addEventListener("click", async () => {
+              await fetch("/api/v1/agents/" + encodeURIComponent(a.id) + (a.disabled ? "/enable" : "/disable"), {
+                method: "POST", headers: { "X-CSRF-Token": csrfToken },
+              });
+              await loadData();
+            });
+            li.appendChild(document.createTextNode(" ")); li.appendChild(togBtn);
+            for (const cr of (a.credentials || [])) {
+              if (!cr.revoked_at) {
+                const rot = document.createElement("button"); rot.textContent = "Rotate " + cr.id.slice(0, 6);
+                rot.addEventListener("click", async () => {
+                  const r = await fetch("/api/v1/agents/" + encodeURIComponent(a.id) + "/credentials/" + encodeURIComponent(cr.id) + "/rotate", {
+                    method: "POST", headers: { "X-CSRF-Token": csrfToken },
+                  });
+                  if (r.ok) { showOneTimeToken((await r.json()).token); await loadData(); }
+                });
+                const rev = document.createElement("button"); rev.textContent = "Revoke " + cr.id.slice(0, 6);
+                rev.addEventListener("click", async () => {
+                  await fetch("/api/v1/agents/" + encodeURIComponent(a.id) + "/credentials/" + encodeURIComponent(cr.id) + "/revoke", {
+                    method: "POST", headers: { "X-CSRF-Token": csrfToken },
+                  });
+                  await loadData();
+                });
+                li.appendChild(document.createTextNode(" ")); li.appendChild(rot);
+                li.appendChild(document.createTextNode(" ")); li.appendChild(rev);
+              }
+            }
+            agentsEl.appendChild(li);
+          }
+        }
       }
       async function refresh() {
         const setup = await (await fetch("/api/v1/setup")).json();
         if (setup.setup_required) { show("setup-panel", true); show("login-panel", false); show("app-panel", false); statusEl.textContent = "Instance unclaimed. Enter setup code."; return; }
         const meRes = await fetch("/api/v1/auth/me");
-        if (!meRes.ok) { show("setup-panel", false); show("login-panel", true); show("app-panel", false); statusEl.textContent = "Signed out."; return; }
+        if (!meRes.ok) { clearTokenBanner(); show("setup-panel", false); show("login-panel", true); show("app-panel", false); statusEl.textContent = "Signed out."; return; }
         const me = await meRes.json(); csrfToken = me.csrf_token;
         document.getElementById("whoami").textContent = "Signed in as " + me.user.display_name;
         show("setup-panel", false); show("login-panel", false); show("app-panel", true); statusEl.textContent = "Authenticated.";
         await loadData();
       }
+      document.getElementById("dismiss-token").addEventListener("click", clearTokenBanner);
       document.getElementById("setup-btn").addEventListener("click", async () => {
         const res = await fetch("/api/v1/setup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ setup_code: document.getElementById("setup-code").value, username: document.getElementById("setup-user").value, display_name: document.getElementById("setup-name").value, password: document.getElementById("setup-pass").value }) });
-        document.getElementById("setup-code").value = ""; document.getElementById("setup-pass").value = ""; statusEl.textContent = "Setup -> " + res.status; await refresh();
+        document.getElementById("setup-code").value = ""; document.getElementById("setup-pass").value = "";
+        statusEl.textContent = "Setup -> " + res.status; await refresh();
       });
       document.getElementById("login-btn").addEventListener("click", async () => {
         const res = await fetch("/api/v1/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: document.getElementById("login-user").value, password: document.getElementById("login-pass").value }) });
         document.getElementById("login-pass").value = ""; statusEl.textContent = "Login -> " + res.status; await refresh();
       });
       document.getElementById("logout-btn").addEventListener("click", async () => {
+        clearTokenBanner();
         await fetch("/api/v1/auth/logout", { method: "POST", headers: { "X-CSRF-Token": csrfToken } }); csrfToken = ""; await refresh();
       });
       document.getElementById("add-col").addEventListener("click", async () => {
@@ -93,6 +180,19 @@
         const res = await fetch("/api/v1/collections", { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken }, body: JSON.stringify({ title }) });
         statusEl.textContent = "POST /api/v1/collections -> " + res.status;
         if (res.ok) { document.getElementById("col-title").value = ""; await loadData(); }
+      });
+      document.getElementById("add-agent").addEventListener("click", async () => {
+        const name = document.getElementById("agent-name").value.trim(); if (!name) return;
+        const scopes = [];
+        if (document.getElementById("scope-read").checked) scopes.push("items:read");
+        if (document.getElementById("scope-write").checked) scopes.push("items:write");
+        const grants = Array.from(document.querySelectorAll(".grant-cb:checked")).map(el => el.value);
+        const res = await fetch("/api/v1/agents", {
+          method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+          body: JSON.stringify({ name, scopes, resource_grants: grants }),
+        });
+        statusEl.textContent = "POST /api/v1/agents -> " + res.status;
+        if (res.ok) { document.getElementById("agent-name").value = ""; await loadData(); }
       });
       refresh();
     </script>

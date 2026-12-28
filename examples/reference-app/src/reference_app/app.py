@@ -40,7 +40,7 @@ from joinery.auth import (
     verify_password,
 )
 from joinery.commands import MutationOptions, Pipeline
-from joinery.contracts.actor import Actor
+from joinery.contracts.actor import Actor, ActorKind
 from joinery.db.engine import create_db_engine
 from joinery.db.maintenance import assert_no_pending_maintenance, read_maintenance_record
 from joinery.db.migrations import SchemaState, schema_status, upgrade_database
@@ -50,12 +50,11 @@ from joinery.lock import InstanceLock
 from joinery.proposals import ProposalOperation, ProposalService
 from joinery.storage import preflight_data_dir
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import text
 
 from . import agents as ref_agents
 from . import auth as ref_auth
+from . import capabilities as ref_caps
 from . import command_store as ref_cmd_store
-from . import commands
 from . import proposal_store as ref_proposals
 
 _SRC_ROOT = Path(__file__).resolve().parent.parent
@@ -241,6 +240,7 @@ def create_app(
         allow_human_self_review=False,
         clock=clock,
     )
+    app_registry = ref_caps.build_application_registry()
     pipeline = Pipeline(
         engine,
         audit_store=ref_cmd_store.SqliteAuditStore(),
@@ -900,6 +900,14 @@ def create_app(
             raise AppError(403, ErrorCode.FORBIDDEN, "Audit history requires unrestricted access.")
         return actor
 
+    @app.get("/api/v1/capabilities")
+    def get_capabilities(request: Request) -> dict[str, Any]:
+        actor = _resolve_request_actor(request, mutation=False)
+        return app_registry.export_catalog(
+            include_human_only=(actor.kind == ActorKind.USER),
+            actor_scopes=actor.scopes,
+        )
+
     @app.get("/api/v1/audit")
     def get_audit(
         limit: int = 50,
@@ -913,22 +921,10 @@ def create_app(
 
     @app.get("/api/v1/collections")
     def list_collections(actor: Actor = Depends(require_read_actor)) -> dict[str, Any]:
-        if actor.resource_grants is not None:
-            if not actor.resource_grants:
-                return {"items": []}
-            ids = sorted(actor.resource_grants)
-            placeholders = ", ".join(f":id{i}" for i in range(len(ids)))
-            params = {f"id{i}": v for i, v in enumerate(ids)}
-            with engine.connect() as conn:
-                rows = conn.execute(
-                    text(
-                        f"SELECT id, title, revision, created_at FROM collections "  # noqa: S608
-                        f"WHERE id IN ({placeholders}) ORDER BY created_at, id"
-                    ),
-                    params,
-                ).mappings()
-                return {"items": [dict(r) for r in rows]}
-        return {"items": commands.list_collections(engine)}
+        handler = app_registry.get("collections.list").query_handler
+        assert handler is not None
+        result: dict[str, Any] = handler(engine, actor)
+        return result
 
     @app.post("/api/v1/collections", status_code=201)
     def create_collection(
@@ -939,7 +935,7 @@ def create_app(
     ) -> JSONResponse:
         del actor
         outcome = pipeline.run(
-            commands.CreateCollectionCmd(title=body.title),
+            app_registry.build_command("collections.create", {"title": body.title}),
             actor_revalidator=_tx_revalidator(request, mutation=True),
             request_id=_safe_request_id(request),
             options=MutationOptions(
@@ -959,7 +955,14 @@ def create_app(
     ) -> JSONResponse:
         del actor
         outcome = pipeline.run(
-            commands.UpdateCollectionCmd(collection_id=collection_id, title=body.title),
+            app_registry.build_command(
+                "collections.update",
+                {
+                    "collection_id": collection_id,
+                    "title": body.title,
+                    "expected_revision": body.expected_revision,
+                },
+            ),
             actor_revalidator=_tx_revalidator(request, mutation=True),
             request_id=_safe_request_id(request),
             options=MutationOptions(
@@ -972,22 +975,10 @@ def create_app(
 
     @app.get("/api/v1/items")
     def list_items(actor: Actor = Depends(require_read_actor)) -> dict[str, Any]:
-        if actor.resource_grants is not None:
-            if not actor.resource_grants:
-                return {"items": []}
-            ids = sorted(actor.resource_grants)
-            placeholders = ", ".join(f":id{i}" for i in range(len(ids)))
-            params = {f"id{i}": v for i, v in enumerate(ids)}
-            with engine.connect() as conn:
-                rows = conn.execute(
-                    text(
-                        "SELECT id, collection_id, name, note, revision, created_at FROM items "  # noqa: S608
-                        f"WHERE collection_id IN ({placeholders}) ORDER BY created_at, id"
-                    ),
-                    params,
-                ).mappings()
-                return {"items": [dict(r) for r in rows]}
-        return {"items": commands.list_items(engine)}
+        handler = app_registry.get("items.list").query_handler
+        assert handler is not None
+        result: dict[str, Any] = handler(engine, actor)
+        return result
 
     @app.post("/api/v1/items", status_code=201)
     def create_item(
@@ -998,8 +989,9 @@ def create_app(
     ) -> JSONResponse:
         require_resource_access(actor, body.collection_id)
         outcome = pipeline.run(
-            commands.CreateItemCmd(
-                collection_id=body.collection_id, name=body.name, note=body.note
+            app_registry.build_command(
+                "items.create",
+                {"collection_id": body.collection_id, "name": body.name, "note": body.note},
             ),
             actor_revalidator=_tx_revalidator(request, mutation=True),
             request_id=_safe_request_id(request),
@@ -1020,11 +1012,15 @@ def create_app(
     ) -> JSONResponse:
         require_resource_access(actor, body.collection_id)
         outcome = pipeline.run(
-            commands.UpdateItemCmd(
-                item_id=item_id,
-                collection_id=body.collection_id,
-                name=body.name,
-                note=body.note,
+            app_registry.build_command(
+                "items.update",
+                {
+                    "item_id": item_id,
+                    "collection_id": body.collection_id,
+                    "name": body.name,
+                    "note": body.note,
+                    "expected_revision": body.expected_revision,
+                },
             ),
             actor_revalidator=_tx_revalidator(request, mutation=True),
             request_id=_safe_request_id(request),
@@ -1109,13 +1105,17 @@ def create_app(
     ) -> dict[str, Any]:
         require_human_actor(actor)
         require_scopes(actor, ("proposals:review",))
-        return proposal_service.approve(
+        handler = app_registry.get("proposals.approve").lifecycle_handler
+        assert handler is not None
+        res: dict[str, Any] = handler(
+            proposal_service,
             proposal_id,
             reviewer_revalidator=_tx_revalidator(request, mutation=True),
             submitter_revalidator=_submitter_reval,
             request_id=_safe_request_id(request),
             rationale=body.rationale,
         )
+        return res
 
     @app.post("/api/v1/proposals/{proposal_id}/reject")
     def reject_proposal(

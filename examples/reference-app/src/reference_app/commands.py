@@ -35,7 +35,7 @@ class CreateCollectionCmd:
     title: str
     operation: str = "collections.create"
     required_scopes: tuple[str, ...] = ("items:write",)
-    human_only: bool = False
+    human_only: bool = True
     requires_expected_revision: bool = False
 
     def target_resource_id(self) -> str | None:

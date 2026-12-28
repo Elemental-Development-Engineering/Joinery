@@ -227,16 +227,15 @@ class PipelineProposalFiler:
         ctx: CommandContext,
         command: Command,
         staged: CommandResult,
+        *,
+        expected_revision: int | None = None,
+        operation_version: int = 1,
     ) -> dict[str, Any]:
         payload = command.fingerprint_payload()
-        expected_rev = (
-            staged.revision - 1
-            if command.requires_expected_revision and staged.revision is not None
-            else None
-        )
+        expected_rev = expected_revision
         op = ProposalOperation(
             op_id=command.operation,
-            version=1,
+            version=operation_version,
             payload=payload,
             resource_id=staged.resource_id or command.target_resource_id(),
             expected_revision=expected_rev,
@@ -278,34 +277,42 @@ def list_authorized_proposals(
     engine: Engine, actor: Actor, *, status: str | None = None, limit: int = 50
 ) -> list[dict[str, Any]]:
     bounded = max(1, min(limit, 100))
+    is_reviewer = actor.kind == ActorKind.USER and "proposals:review" in actor.scopes
+    clauses: list[str] = []
+    params: dict[str, Any] = {}
+    if status:
+        clauses.append("status = :st")
+        params["st"] = status
+    if not is_reviewer:
+        clauses.append("submitter_id = :sid AND submitter_kind = :sk")
+        params["sid"] = actor.id
+        params["sk"] = actor.kind.value
+    if actor.resource_grants is not None:
+        if not actor.resource_grants:
+            return []
+        rids = sorted(actor.resource_grants)
+        phs = ", ".join(f":rg{i}" for i in range(len(rids)))
+        for i, rv in enumerate(rids):
+            params[f"rg{i}"] = rv
+        clauses.append(
+            f"NOT EXISTS (SELECT 1 FROM json_each(proposals.resource_ids_json) "  # noqa: S608
+            f"WHERE value NOT IN ({phs}))"
+        )
+    where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
     with engine.connect() as conn:
-        if status:
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT id, status, submitter_id, submitter_kind, credential_id, "
-                        "sponsor_id, operations_json, resource_ids_json, rationale, "
-                        "review_rationale, reviewer_id, created_at, reviewed_at "
-                        "FROM proposals WHERE status = :st ORDER BY created_at DESC LIMIT 200"
-                    ),
-                    {"st": status},
-                )
-                .mappings()
-                .all()
+        rows = (
+            conn.execute(
+                text(
+                    "SELECT id, status, submitter_id, submitter_kind, credential_id, "  # noqa: S608
+                    "sponsor_id, operations_json, resource_ids_json, rationale, "
+                    "review_rationale, reviewer_id, created_at, reviewed_at "
+                    f"FROM proposals {where}ORDER BY created_at DESC LIMIT :lim"
+                ),
+                {**params, "lim": bounded},
             )
-        else:
-            rows = (
-                conn.execute(
-                    text(
-                        "SELECT id, status, submitter_id, submitter_kind, credential_id, "
-                        "sponsor_id, operations_json, resource_ids_json, rationale, "
-                        "review_rationale, reviewer_id, created_at, reviewed_at "
-                        "FROM proposals ORDER BY created_at DESC LIMIT 200"
-                    )
-                )
-                .mappings()
-                .all()
-            )
+            .mappings()
+            .all()
+        )
     out: list[dict[str, Any]] = []
     for r in rows:
         rec = _row_to_record(r)

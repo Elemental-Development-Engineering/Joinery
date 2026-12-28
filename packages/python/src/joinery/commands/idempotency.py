@@ -97,10 +97,12 @@ def request_fingerprint(
     operation: str,
     payload: dict[str, Any],
     expected_revision: int | None = None,
+    operation_version: int = 1,
 ) -> str:
     blob = canonical_json(
         {
             "operation": operation,
+            "operation_version": operation_version,
             "expected_revision": expected_revision,
             "payload": payload,
         }

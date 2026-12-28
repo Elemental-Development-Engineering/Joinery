@@ -259,7 +259,17 @@ def test_pre_replay_authz_same_conn_revalidation_and_duplicate_key_header(
         ac = TestClient(app)
         a_hdrs = {"Authorization": f"Bearer {tok}", "Idempotency-Key": "create-via-agent"}
         sentinel = "PRIVATE_TITLE_SENTINEL_999"
-        r1 = ac.post("/api/v1/collections", headers=a_hdrs, json={"title": sentinel})
+        # Agent collections.create is DENY under J2-D mandatory review policy
+        assert (
+            ac.post("/api/v1/collections", headers=a_hdrs, json={"title": sentinel}).status_code
+            == 403
+        )
+        # Owner creates collection with idempotency key; free-text sentinel stays out of audit
+        r1 = client.post(
+            "/api/v1/collections",
+            headers={**hdrs, "Idempotency-Key": "create-via-owner"},
+            json={"title": sentinel},
+        )
         assert r1.status_code == 201
         cid = r1.json()["id"]
 
@@ -267,24 +277,26 @@ def test_pre_replay_authz_same_conn_revalidation_and_duplicate_key_header(
         events = list_audit_events(app.state.engine, limit=50)
         assert all(sentinel not in json.dumps(e["summary"]) for e in events)
 
-        # Agent becomes resource-scoped to [] -> replay MUST be denied (403), NOT cached 201!
+        # Owner becomes resource-scoped to [] -> replay MUST be denied (403), NOT cached 201!
         with app.state.engine.begin() as conn:
-            conn.execute(
-                text("UPDATE agents SET resource_grants_json = '[]' WHERE id = :id"),
-                {"id": aid},
-            )
+            conn.execute(text("UPDATE users SET resource_grants_json = '[]'"))
         assert (
-            ac.post("/api/v1/collections", headers=a_hdrs, json={"title": sentinel}).status_code
+            client.post(
+                "/api/v1/collections",
+                headers={**hdrs, "Idempotency-Key": "create-via-owner"},
+                json={"title": sentinel},
+            ).status_code
             == 403
         )
 
-        # Restore unrestricted agent -> replay succeeds with X-Idempotent-Replay!
+        # Restore unrestricted owner -> replay succeeds with X-Idempotent-Replay!
         with app.state.engine.begin() as conn:
-            conn.execute(
-                text("UPDATE agents SET resource_grants_json = NULL WHERE id = :id"),
-                {"id": aid},
-            )
-        r_rep = ac.post("/api/v1/collections", headers=a_hdrs, json={"title": sentinel})
+            conn.execute(text("UPDATE users SET resource_grants_json = NULL"))
+        r_rep = client.post(
+            "/api/v1/collections",
+            headers={**hdrs, "Idempotency-Key": "create-via-owner"},
+            json={"title": sentinel},
+        )
         assert r_rep.status_code == 201
         assert r_rep.json()["id"] == cid
         assert r_rep.headers.get("x-idempotent-replay") == "true"

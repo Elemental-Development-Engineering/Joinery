@@ -58,13 +58,10 @@ STALE_CODE="$(curl -s -o /dev/null -w '%{http_code}' -b "$COOKIE_JAR" -X PATCH "
   -d '{"title":"Stale","expected_revision":1}')"
 test "$STALE_CODE" = "409"
 
-# Owner audit feed contains mutation records
-curl -sf -b "$COOKIE_JAR" "${ORIGIN}/api/v1/audit" | grep -q 'collections.update'
-
-# Scoped agent enrollment, read 200, denied write 403
+# Scoped agent with items:read + items:write: ordinary PATCH requires human review (202)!
 AID="$(curl -sf -b "$COOKIE_JAR" -X POST "${ORIGIN}/api/v1/agents" \
   -H "Origin: ${ORIGIN}" -H "X-CSRF-Token: ${CSRF}" -H "Content-Type: application/json" \
-  -d "{\"name\":\"Smoke Agent\",\"scopes\":[\"items:read\"],\"resource_grants\":[\"${CID}\"]}" \
+  -d "{\"name\":\"Smoke Agent\",\"scopes\":[\"items:read\",\"items:write\"],\"resource_grants\":[\"${CID}\"]}" \
   | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')"
 CRED_JSON="$(curl -sf -b "$COOKIE_JAR" -X POST "${ORIGIN}/api/v1/agents/${AID}/credentials" \
   -H "Origin: ${ORIGIN}" -H "X-CSRF-Token: ${CSRF}" -H "Content-Type: application/json" \
@@ -72,11 +69,21 @@ CRED_JSON="$(curl -sf -b "$COOKIE_JAR" -X POST "${ORIGIN}/api/v1/agents/${AID}/c
 CRED_ID="$(echo "$CRED_JSON" | python3 -c 'import sys,json; print(json.load(sys.stdin)["credential_id"])')"
 AGENT_TOK="$(echo "$CRED_JSON" | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])')"
 
-curl -sf -H "Authorization: Bearer ${AGENT_TOK}" "${ORIGIN}/api/v1/collections" | grep -q "$CID"
-WRITE_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "${ORIGIN}/api/v1/items" \
+# Ordinary agent PATCH -> 202 PENDING proposal (canonical title NOT changed yet!)
+PROP_RES="$(curl -s -w '\n%{http_code}' -X PATCH "${ORIGIN}/api/v1/collections/${CID}" \
   -H "Authorization: Bearer ${AGENT_TOK}" -H "Content-Type: application/json" \
-  -d "{\"collection_id\":\"${CID}\",\"name\":\"Denied\"}")"
-test "$WRITE_CODE" = "403"
+  -d '{"title":"Agent Approved Title","expected_revision":2}')"
+PROP_CODE="$(echo "$PROP_RES" | tail -n1)"
+test "$PROP_CODE" = "202"
+PID="$(echo "$PROP_RES" | head -n1 | python3 -c 'import sys,json; print(json.load(sys.stdin)["proposal_id"])')"
+curl -sf -H "Authorization: Bearer ${AGENT_TOK}" "${ORIGIN}/api/v1/collections" | grep -q 'Smoke Renamed'
+
+# Owner approves proposal -> canonical title updated & revision -> 3!
+curl -sf -b "$COOKIE_JAR" -X POST "${ORIGIN}/api/v1/proposals/${PID}/approve" \
+  -H "Origin: ${ORIGIN}" -H "X-CSRF-Token: ${CSRF}" -H "Content-Type: application/json" \
+  -d '{"rationale":"Smoke approved"}' | grep -q '"status":"APPROVED"'
+curl -sf -H "Authorization: Bearer ${AGENT_TOK}" "${ORIGIN}/api/v1/collections" | grep -q 'Agent Approved Title'
+curl -sf -b "$COOKIE_JAR" "${ORIGIN}/api/v1/audit" | grep -q "$PID"
 
 if timeout 30 docker run --rm --name "$C2" -v "${VOL}:/data" -e "JOINERY_ALLOW_INSECURE_HTTP=true" "$IMAGE" >"$C2_LOG" 2>&1; then
   echo "ERROR: second container unexpectedly started on locked data volume"
@@ -89,12 +96,11 @@ for i in $(seq 1 30); do
   if curl -sf "${ORIGIN}/readyz" >/dev/null 2>&1; then break; fi
   sleep 0.5
 done
-curl -sf -b "$COOKIE_JAR" "${ORIGIN}/api/v1/collections" | grep -q "$CID"
-curl -sf -H "Authorization: Bearer ${AGENT_TOK}" "${ORIGIN}/api/v1/collections" | grep -q "$CID"
+curl -sf -b "$COOKIE_JAR" "${ORIGIN}/api/v1/collections" | grep -q 'Agent Approved Title'
 
 curl -sf -b "$COOKIE_JAR" -X POST "${ORIGIN}/api/v1/agents/${AID}/credentials/${CRED_ID}/revoke" \
   -H "Origin: ${ORIGIN}" -H "X-CSRF-Token: ${CSRF}" >/dev/null
 REV_CODE="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${AGENT_TOK}" "${ORIGIN}/api/v1/collections")"
 test "$REV_CODE" = "401"
 
-echo "CONTAINER_SMOKE_OK image=${IMAGE} port=${PORT} collection=${CID} agent=${AID}"
+echo "CONTAINER_SMOKE_OK image=${IMAGE} port=${PORT} collection=${CID} agent=${AID} proposal=${PID}"

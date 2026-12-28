@@ -6,20 +6,21 @@
     <title>Joinery Reference App</title>
     <style>
       body { font-family: system-ui, sans-serif; margin: 2rem; color: #1b241a; background: #f6f7f5; }
-      main { max-width: 52rem; margin: 0 auto; background: #fff; padding: 1.5rem; border: 1px solid #d5dbd3; border-radius: 8px; }
+      main { max-width: 56rem; margin: 0 auto; background: #fff; padding: 1.5rem; border: 1px solid #d5dbd3; border-radius: 8px; }
       h1 { color: #344532; margin-top: 0; }
       .row { display: flex; gap: 0.5rem; margin: 0.5rem 0; flex-wrap: wrap; align-items: center; }
       input { padding: 0.4rem 0.6rem; border: 1px solid #b8c2b5; border-radius: 4px; }
       button { padding: 0.35rem 0.7rem; background: #344532; color: #fff; border: 0; border-radius: 4px; cursor: pointer; }
       pre { background: #eef1ec; padding: 0.75rem; border-radius: 4px; overflow-x: auto; }
       .secret-box { background: #fff6dc; border: 1px solid #d5b453; padding: 0.75rem; border-radius: 4px; margin: 0.75rem 0; }
+      .prop-card { border: 1px solid #d5dbd3; padding: 0.75rem; border-radius: 6px; margin: 0.5rem 0; background: #fafbf9; }
       .hidden { display: none; }
     </style>
   </head>
   <body>
     <main>
       <h1>Joinery Reference App</h1>
-      <p>Synthetic collection/item and sponsored-agent service. No external scripts or telemetry.</p>
+      <p>Synthetic collection/item, sponsored-agent, and proposal review service. No external scripts or telemetry.</p>
       <pre id="status">Loading status...</pre>
 
       <section id="setup-panel" class="hidden">
@@ -56,6 +57,9 @@
         <h2>Items</h2>
         <ul id="items"></ul>
 
+        <h2>Proposal Inbox (human review)</h2>
+        <div id="proposals"></div>
+
         <h2>Sponsored Agents (owner only)</h2>
         <div id="token-banner" class="secret-box hidden">
           <strong>One-time bearer credential (copy now; not stored in browser):</strong>
@@ -84,6 +88,67 @@
         document.getElementById("token-value").textContent = tok;
         show("token-banner", true);
       }
+      async function loadProposals() {
+        const box = document.getElementById("proposals");
+        box.textContent = "";
+        const res = await fetch("/api/v1/proposals");
+        if (!res.ok) return;
+        const props = (await res.json()).items || [];
+        if (!props.length) {
+          const p = document.createElement("p");
+          p.textContent = "No proposals.";
+          box.appendChild(p);
+          return;
+        }
+        for (const pr of props) {
+          const card = document.createElement("div");
+          card.className = "prop-card";
+          const hdr = document.createElement("strong");
+          hdr.textContent = pr.status + " — " + pr.id + " (submitter: " + pr.submitter_kind + ":" + pr.submitter_id + ")";
+          card.appendChild(hdr);
+          const pre = document.createElement("pre");
+          pre.textContent = JSON.stringify(pr.operations, null, 2);
+          card.appendChild(pre);
+          if (pr.status === "PENDING") {
+            const row = document.createElement("div");
+            row.className = "row";
+            const rat = document.createElement("input");
+            rat.type = "text";
+            rat.placeholder = "Optional review rationale";
+            const approve = document.createElement("button");
+            approve.textContent = "Approve";
+            approve.addEventListener("click", async () => {
+              const r = await fetch("/api/v1/proposals/" + encodeURIComponent(pr.id) + "/approve", {
+                method: "POST",
+                headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+                body: JSON.stringify({ rationale: rat.value }),
+              });
+              statusEl.textContent = "Approve " + pr.id + " -> " + r.status;
+              await loadData();
+            });
+            const reject = document.createElement("button");
+            reject.textContent = "Reject";
+            reject.addEventListener("click", async () => {
+              const r = await fetch("/api/v1/proposals/" + encodeURIComponent(pr.id) + "/reject", {
+                method: "POST",
+                headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+                body: JSON.stringify({ rationale: rat.value }),
+              });
+              statusEl.textContent = "Reject " + pr.id + " -> " + r.status;
+              await loadData();
+            });
+            row.appendChild(rat);
+            row.appendChild(approve);
+            row.appendChild(reject);
+            card.appendChild(row);
+          } else if (pr.review_rationale) {
+            const note = document.createElement("div");
+            note.textContent = "Review note: " + pr.review_rationale;
+            card.appendChild(note);
+          }
+          box.appendChild(card);
+        }
+      }
       async function loadData() {
         const [cRes, iRes, aRes] = await Promise.all([
           fetch("/api/v1/collections"),
@@ -96,14 +161,14 @@
         const colsEl = document.getElementById("collections"); colsEl.textContent = "";
         const grantsEl = document.getElementById("agent-col-grants"); grantsEl.textContent = "";
         for (const c of cols) {
-          const li = document.createElement("li"); li.textContent = c.title + " (" + c.id + ")"; colsEl.appendChild(li);
+          const li = document.createElement("li"); li.textContent = c.title + " (rev " + c.revision + ", " + c.id + ")"; colsEl.appendChild(li);
           const lbl = document.createElement("label");
           const cb = document.createElement("input"); cb.type = "checkbox"; cb.className = "grant-cb"; cb.value = c.id;
           lbl.appendChild(cb); lbl.appendChild(document.createTextNode(" " + c.title)); grantsEl.appendChild(lbl);
         }
         const itemsEl = document.getElementById("items"); itemsEl.textContent = "";
         for (const it of items) {
-          const li = document.createElement("li"); li.textContent = it.name + " [" + it.collection_id + "]"; itemsEl.appendChild(li);
+          const li = document.createElement("li"); li.textContent = it.name + " (rev " + it.revision + ") [" + it.collection_id + "]"; itemsEl.appendChild(li);
         }
         const agentsEl = document.getElementById("agents"); agentsEl.textContent = "";
         if (aRes.ok) {
@@ -150,6 +215,7 @@
             agentsEl.appendChild(li);
           }
         }
+        await loadProposals();
       }
       async function refresh() {
         const setup = await (await fetch("/api/v1/setup")).json();

@@ -228,6 +228,7 @@ class Pipeline:
                             entity_id=existing.entity_id,
                             revision=existing.entity_revision,
                             replayed=True,
+                            review_required=(existing.entity_type == "proposal"),
                         )
 
                 # 4. Optimistic concurrency precondition
@@ -256,12 +257,26 @@ class Pipeline:
                     savepoint.rollback()
                     raise
 
-                # 6. Review policy evaluation
-                needs_review = (
-                    self._review.requires_review(actor, command, staged)
-                    if self._review is not None
-                    else False
-                )
+                # 6. Review policy evaluation (evaluate() -> ReviewDecision or requires_review())
+                needs_review = False
+                if self._review is not None:
+                    if hasattr(self._review, "evaluate"):
+                        decision = self._review.evaluate(actor, command, staged)
+                        dec_str = str(decision)
+                        if dec_str == "ALLOW_DIRECT":
+                            needs_review = False
+                        elif dec_str == "REQUIRE_REVIEW":
+                            needs_review = True
+                        else:
+                            savepoint.rollback()
+                            tx.rollback()
+                            raise AppError(
+                                403,
+                                ErrorCode.FORBIDDEN,
+                                "Operation is denied by application policy.",
+                            )
+                    else:
+                        needs_review = self._review.requires_review(actor, command, staged)
                 if needs_review:
                     savepoint.rollback()
                     if opts.dry_run:
@@ -275,12 +290,56 @@ class Pipeline:
                             dry_run=True,
                             review_required=True,
                         )
-                    # J2-C: proposal filing stays disabled until J2-D adds full audit/idempotency.
-                    tx.rollback()
-                    raise AppError(
-                        409,
-                        ErrorCode.REVIEW_REQUIRED,
-                        "This operation requires human review before committing.",
+                    if self._proposals is None:
+                        tx.rollback()
+                        raise AppError(
+                            409,
+                            ErrorCode.REVIEW_REQUIRED,
+                            "This operation requires human review before committing.",
+                        )
+                    filed = self._proposals.file_proposal(ctx, command, staged)
+                    pid = str(filed.get("proposal_id", ""))
+                    self._audit.append(
+                        conn,
+                        build_audit_event(
+                            actor=actor,
+                            operation="proposals.submit",
+                            request_id=request_id,
+                            entity_type="proposal",
+                            entity_id=pid,
+                            entity_revision=None,
+                            summary={"status": "PENDING", "op_count": 1},
+                            occurred_at=now,
+                            allowed_summary_keys=frozenset({"status", "op_count"}),
+                            proposal_id=pid or None,
+                        ),
+                    )
+                    if key_hash is not None and self._idempotency is not None:
+                        self._idempotency.purge_expired(conn, now=now, limit=25)
+                        self._idempotency.store(
+                            conn,
+                            IdempotencyRecord(
+                                actor_kind=actor.kind.value,
+                                actor_id=actor.id,
+                                operation=command.operation,
+                                key_sha256=key_hash,
+                                fingerprint=fp,
+                                entity_type="proposal",
+                                entity_id=pid,
+                                entity_revision=None,
+                                resource_id=staged.resource_id,
+                                result=dict(filed),
+                                expires_at=now + opts.idempotency_ttl_seconds,
+                            ),
+                        )
+                    tx.commit()
+                    return MutationOutcome(
+                        operation=command.operation,
+                        result=dict(filed),
+                        entity_type="proposal",
+                        entity_id=pid,
+                        revision=None,
+                        review_required=True,
                     )
 
                 # 7. Dry-run explicitly rolls back the ENTIRE outer write transaction

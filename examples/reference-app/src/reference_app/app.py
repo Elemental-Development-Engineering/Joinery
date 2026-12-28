@@ -39,6 +39,7 @@ from joinery.auth import (
     validation_error_body,
     verify_password,
 )
+from joinery.commands import MutationOptions, Pipeline
 from joinery.contracts.actor import Actor
 from joinery.db.engine import create_db_engine
 from joinery.db.maintenance import assert_no_pending_maintenance, read_maintenance_record
@@ -52,6 +53,7 @@ from sqlalchemy import text
 
 from . import agents as ref_agents
 from . import auth as ref_auth
+from . import command_store as ref_cmd_store
 from . import commands
 
 _SRC_ROOT = Path(__file__).resolve().parent.parent
@@ -64,7 +66,7 @@ AUTH_BODY_MAX_BYTES = 8192
 _FORBIDDEN_QUERY_CREDS = frozenset({"token", "access_token", "api_key"})
 
 ROLE_SCOPES: dict[str, frozenset[str]] = {
-    "owner": frozenset({"items:read", "items:write", "agents:read", "agents:manage"}),
+    "owner": frozenset({"items:read", "items:write", "agents:read", "agents:manage", "audit:read"}),
     "viewer": frozenset({"items:read"}),
 }
 KNOWN_AGENT_SCOPES: frozenset[str] = frozenset({"items:read", "items:write"})
@@ -96,6 +98,20 @@ class CreateItemBody(BaseModel):
     note: str = Field(default="", max_length=2000)
 
 
+class UpdateCollectionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=1, max_length=200)
+    expected_revision: int | None = Field(default=None, ge=1)
+
+
+class UpdateItemBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    collection_id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=200)
+    note: str = Field(default="", max_length=2000)
+    expected_revision: int | None = Field(default=None, ge=1)
+
+
 class RegisterAgentBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=100)
@@ -111,8 +127,12 @@ class IssueCredentialBody(BaseModel):
 
 
 def _safe_request_id(request: Request) -> str:
-    del request
-    return uuid.uuid4().hex
+    existing = getattr(request.state, "request_id", None)
+    if isinstance(existing, str):
+        return existing
+    rid = uuid.uuid4().hex
+    request.state.request_id = rid
+    return rid
 
 
 def _env_hosts() -> frozenset[str]:
@@ -178,6 +198,12 @@ def create_app(
     setup_limiter = SlidingWindowLimiter(setup_limit, 60.0, clock=mono_clock)
     bearer_limiter = SlidingWindowLimiter(bearer_limit, 60.0, clock=mono_clock)
     global_limiter = SlidingWindowLimiter(global_auth_limit, 60.0, clock=mono_clock)
+    pipeline = Pipeline(
+        engine,
+        audit_store=ref_cmd_store.SqliteAuditStore(),
+        idempotency_store=ref_cmd_store.SqliteIdempotencyStore(),
+        clock=clock,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -193,6 +219,7 @@ def create_app(
                 instance_lock=lock,
             )
             ref_auth.purge_expired_or_revoked_sessions(engine, now=clock())
+            ref_cmd_store.purge_expired_idempotency(engine, now=clock())
             if not ref_auth.has_any_user(engine):
                 setup_code.issue()
             else:
@@ -734,7 +761,101 @@ def create_app(
         )
         return {"status": "revoked"}
 
-    # --- Collections & items (filtered at the SQL query boundary) ---
+    def _extract_idempotency_key(request: Request) -> str | None:
+        vals = [
+            v.decode("latin-1").strip()
+            for k, v in request.scope["headers"]
+            if k.lower() == b"idempotency-key"
+        ]
+        if len(vals) > 1:
+            raise AppError(
+                400, ErrorCode.VALIDATION_FAILED, "Ambiguous duplicate Idempotency-Key header."
+            )
+        return vals[0] if vals else None
+
+    def _tx_revalidator(request: Request, *, mutation: bool) -> Callable[[Any, float], Actor]:
+        del mutation
+        has_cookie = bool(request.cookies.get(cookies.name))
+        raw_cookie = request.cookies.get(cookies.name)
+        has_bearer, bearer = extract_bearer_token(request.scope["headers"])
+
+        def _reval(conn: Any, tx_now: float) -> Actor:
+            if has_cookie and has_bearer:
+                raise AppError(
+                    401,
+                    ErrorCode.UNAUTHENTICATED,
+                    "Ambiguous authentication: provide either a session cookie or a bearer token.",
+                )
+            if has_bearer:
+                assert bearer is not None
+                found = ref_agents.lookup_credential_on_conn(
+                    conn, bearer, expected_prefix=token_prefix, now=tx_now
+                )
+                if found is None:
+                    raise AppError(401, ErrorCode.UNAUTHENTICATED, "Invalid or expired credential.")
+                return resolve_agent_actor(
+                    agent_id=found.agent_id,
+                    credential_id=found.credential_id,
+                    sponsor_id=found.sponsor_id,
+                    agent_disabled=found.agent_disabled,
+                    sponsor_disabled=found.sponsor_disabled,
+                    sponsor_role=found.sponsor_role,
+                    role_scopes=ROLE_SCOPES,
+                    agent_scopes=found.agent_scopes,
+                    credential_scopes=found.credential_scopes,
+                    agent_resources=found.agent_resources,
+                    sponsor_resources=found.sponsor_resources,
+                )
+            if not raw_cookie:
+                raise AppError(401, ErrorCode.UNAUTHENTICATED, "Authentication required.")
+            info = ref_auth.lookup_session_on_conn(conn, raw_cookie, now=tx_now)
+            if info is None:
+                raise AppError(401, ErrorCode.UNAUTHENTICATED, "Invalid or expired session.")
+            return resolve_human_actor(
+                user_id=info.user.id,
+                role=info.user.role,
+                disabled=info.user.disabled,
+                role_scopes=ROLE_SCOPES,
+                resource_grants=info.user.resource_grants,
+            )
+
+        return _reval
+
+    def _mut_response(outcome: Any, status_code: int) -> JSONResponse:
+        hdrs = {}
+        if outcome.replayed:
+            hdrs["X-Idempotent-Replay"] = "true"
+        body = dict(outcome.result)
+        if outcome.dry_run:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "dry_run": True,
+                    "review_required": outcome.review_required,
+                    "preview": body,
+                },
+                headers=hdrs,
+            )
+        return JSONResponse(status_code=status_code, content=body, headers=hdrs)
+
+    def require_audit_read(request: Request) -> Actor:
+        actor = _resolve_request_actor(request, mutation=False)
+        require_human_actor(actor)
+        require_scopes(actor, ("audit:read",))
+        if actor.resource_grants is not None:
+            raise AppError(403, ErrorCode.FORBIDDEN, "Audit history requires unrestricted access.")
+        return actor
+
+    @app.get("/api/v1/audit")
+    def get_audit(
+        limit: int = 50,
+        offset: int = 0,
+        actor: Actor = Depends(require_audit_read),
+    ) -> dict[str, Any]:
+        del actor
+        return {"items": ref_cmd_store.list_audit_events(engine, limit=limit, offset=offset)}
+
+        # --- Collections & items (filtered at the SQL query boundary) ---
 
     @app.get("/api/v1/collections")
     def list_collections(actor: Actor = Depends(require_read_actor)) -> dict[str, Any]:
@@ -747,7 +868,7 @@ def create_app(
             with engine.connect() as conn:
                 rows = conn.execute(
                     text(
-                        f"SELECT id, title, created_at FROM collections "  # noqa: S608
+                        f"SELECT id, title, revision, created_at FROM collections "  # noqa: S608
                         f"WHERE id IN ({placeholders}) ORDER BY created_at, id"
                     ),
                     params,
@@ -758,17 +879,42 @@ def create_app(
     @app.post("/api/v1/collections", status_code=201)
     def create_collection(
         body: CreateCollectionBody,
+        request: Request,
+        dry_run: bool = False,
         actor: Actor = Depends(require_write_actor),
-    ) -> dict[str, Any]:
-        if actor.resource_grants is not None:
-            raise AppError(
-                403,
-                ErrorCode.FORBIDDEN,
-                "Resource-scoped actors cannot create new collections.",
-            )
-        return commands.create_collection(
-            engine, commands.CreateCollectionCommand(title=body.title)
+    ) -> JSONResponse:
+        del actor
+        outcome = pipeline.run(
+            commands.CreateCollectionCmd(title=body.title),
+            actor_revalidator=_tx_revalidator(request, mutation=True),
+            request_id=_safe_request_id(request),
+            options=MutationOptions(
+                idempotency_key=_extract_idempotency_key(request),
+                dry_run=dry_run,
+            ),
         )
+        return _mut_response(outcome, 201)
+
+    @app.patch("/api/v1/collections/{collection_id}")
+    def update_collection(
+        collection_id: str,
+        body: UpdateCollectionBody,
+        request: Request,
+        dry_run: bool = False,
+        actor: Actor = Depends(require_write_actor),
+    ) -> JSONResponse:
+        del actor
+        outcome = pipeline.run(
+            commands.UpdateCollectionCmd(collection_id=collection_id, title=body.title),
+            actor_revalidator=_tx_revalidator(request, mutation=True),
+            request_id=_safe_request_id(request),
+            options=MutationOptions(
+                idempotency_key=_extract_idempotency_key(request),
+                expected_revision=body.expected_revision,
+                dry_run=dry_run,
+            ),
+        )
+        return _mut_response(outcome, 200)
 
     @app.get("/api/v1/items")
     def list_items(actor: Actor = Depends(require_read_actor)) -> dict[str, Any]:
@@ -781,7 +927,7 @@ def create_app(
             with engine.connect() as conn:
                 rows = conn.execute(
                     text(
-                        "SELECT id, collection_id, name, note, created_at FROM items "  # noqa: S608
+                        "SELECT id, collection_id, name, note, revision, created_at FROM items "  # noqa: S608
                         f"WHERE collection_id IN ({placeholders}) ORDER BY created_at, id"
                     ),
                     params,
@@ -792,16 +938,48 @@ def create_app(
     @app.post("/api/v1/items", status_code=201)
     def create_item(
         body: CreateItemBody,
+        request: Request,
+        dry_run: bool = False,
         actor: Actor = Depends(require_write_actor),
-    ) -> dict[str, Any]:
+    ) -> JSONResponse:
         require_resource_access(actor, body.collection_id)
-        return commands.create_item(
-            engine,
-            commands.CreateItemCommand(
+        outcome = pipeline.run(
+            commands.CreateItemCmd(
+                collection_id=body.collection_id, name=body.name, note=body.note
+            ),
+            actor_revalidator=_tx_revalidator(request, mutation=True),
+            request_id=_safe_request_id(request),
+            options=MutationOptions(
+                idempotency_key=_extract_idempotency_key(request),
+                dry_run=dry_run,
+            ),
+        )
+        return _mut_response(outcome, 201)
+
+    @app.patch("/api/v1/items/{item_id}")
+    def update_item(
+        item_id: str,
+        body: UpdateItemBody,
+        request: Request,
+        dry_run: bool = False,
+        actor: Actor = Depends(require_write_actor),
+    ) -> JSONResponse:
+        require_resource_access(actor, body.collection_id)
+        outcome = pipeline.run(
+            commands.UpdateItemCmd(
+                item_id=item_id,
                 collection_id=body.collection_id,
                 name=body.name,
                 note=body.note,
             ),
+            actor_revalidator=_tx_revalidator(request, mutation=True),
+            request_id=_safe_request_id(request),
+            options=MutationOptions(
+                idempotency_key=_extract_idempotency_key(request),
+                expected_revision=body.expected_revision,
+                dry_run=dry_run,
+            ),
         )
+        return _mut_response(outcome, 200)
 
     return app

@@ -38,10 +38,30 @@ CSRF="$(curl -sf -c "$COOKIE_JAR" -X POST "${ORIGIN}/api/v1/setup" \
   -d "{\"setup_code\":\"${CODE}\",\"username\":\"smokeadmin\",\"display_name\":\"Smoke Owner\",\"password\":\"a-very-strong-smoke-pass\"}" \
   | python3 -c 'import sys,json; print(json.load(sys.stdin)["csrf_token"])')"
 
+# Idempotent collection create + replay verification
 CID="$(curl -sf -b "$COOKIE_JAR" -X POST "${ORIGIN}/api/v1/collections" \
-  -H "Origin: ${ORIGIN}" -H "X-CSRF-Token: ${CSRF}" -H "Content-Type: application/json" \
+  -H "Origin: ${ORIGIN}" -H "X-CSRF-Token: ${CSRF}" -H "Idempotency-Key: smoke-col-1" \
+  -H "Content-Type: application/json" \
   -d '{"title":"Smoke Collection"}' | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')"
+REPLAY_HDR="$(curl -sD - -o /dev/null -b "$COOKIE_JAR" -X POST "${ORIGIN}/api/v1/collections" \
+  -H "Origin: ${ORIGIN}" -H "X-CSRF-Token: ${CSRF}" -H "Idempotency-Key: smoke-col-1" \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Smoke Collection"}' | tr -d '\r' | grep -i '^x-idempotent-replay:' || true)"
+echo "$REPLAY_HDR" | grep -qi 'true'
 
+# Revision update (1 -> 2) and stale revision rejection (409)
+curl -sf -b "$COOKIE_JAR" -X PATCH "${ORIGIN}/api/v1/collections/${CID}" \
+  -H "Origin: ${ORIGIN}" -H "X-CSRF-Token: ${CSRF}" -H "Content-Type: application/json" \
+  -d '{"title":"Smoke Renamed","expected_revision":1}' | grep -q '"revision":2'
+STALE_CODE="$(curl -s -o /dev/null -w '%{http_code}' -b "$COOKIE_JAR" -X PATCH "${ORIGIN}/api/v1/collections/${CID}" \
+  -H "Origin: ${ORIGIN}" -H "X-CSRF-Token: ${CSRF}" -H "Content-Type: application/json" \
+  -d '{"title":"Stale","expected_revision":1}')"
+test "$STALE_CODE" = "409"
+
+# Owner audit feed contains mutation records
+curl -sf -b "$COOKIE_JAR" "${ORIGIN}/api/v1/audit" | grep -q 'collections.update'
+
+# Scoped agent enrollment, read 200, denied write 403
 AID="$(curl -sf -b "$COOKIE_JAR" -X POST "${ORIGIN}/api/v1/agents" \
   -H "Origin: ${ORIGIN}" -H "X-CSRF-Token: ${CSRF}" -H "Content-Type: application/json" \
   -d "{\"name\":\"Smoke Agent\",\"scopes\":[\"items:read\"],\"resource_grants\":[\"${CID}\"]}" \

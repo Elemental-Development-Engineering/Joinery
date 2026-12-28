@@ -429,8 +429,8 @@ def revoke_credential(
             raise AppError(404, ErrorCode.NOT_FOUND, "Active credential not found.")
 
 
-def lookup_credential(
-    engine: Engine,
+def lookup_credential_on_conn(
+    conn: Connection,
     raw_token: str,
     *,
     expected_prefix: str = TOKEN_PREFIX,
@@ -440,7 +440,7 @@ def lookup_credential(
     if parsed is None:
         return None
     ts = time.time() if now is None else now
-    with engine.connect() as conn:
+    if True:
         row = (
             conn.execute(
                 text(
@@ -479,3 +479,14 @@ def lookup_credential(
         agent_resources=_decode_set(row["agent_resources"]),
         sponsor_resources=_decode_set(row["sponsor_resources"]),
     )
+
+
+def lookup_credential(
+    engine: Engine,
+    raw_token: str,
+    *,
+    expected_prefix: str = TOKEN_PREFIX,
+    now: float | None = None,
+) -> AgentLookupResult | None:
+    with engine.connect() as conn:
+        return lookup_credential_on_conn(conn, raw_token, expected_prefix=expected_prefix, now=now)

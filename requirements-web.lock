@@ -11,6 +11,12 @@ anyio==4.16.0
     #   fastapi
     #   starlette
     #   watchfiles
+argon2-cffi==25.1.0
+    # via elemental-joinery
+argon2-cffi-bindings==26.2.0
+    # via argon2-cffi
+cffi==2.1.1
+    # via argon2-cffi-bindings
 click==8.5.1
     # via uvicorn
 fastapi==0.162.7
@@ -27,6 +33,8 @@ markupsafe==3.0.4
     # via mako
 opentelemetry-api==1.46.2
     # via fastapi
+pycparser==3.12 ; implementation_name != 'PyPy'
+    # via cffi
 pydantic==2.14.4
     # via
     #   elemental-joinery

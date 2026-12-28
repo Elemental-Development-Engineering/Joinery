@@ -36,6 +36,6 @@ def test_upgrade_refuses_unlocked_and_mismatched_instance_lock(tmp_path: Path) -
             res = upgrade_database(
                 engine, db_path, mig, data_dir=data_dir, instance_lock=right_lock
             )
-            assert res.new_revisions == ("0001_initial",)
+            assert res.new_revisions == ("0002_human_identity",)
     finally:
         engine.dispose()

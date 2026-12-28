@@ -57,7 +57,7 @@ def test_alembic_upgrade_snapshot_and_preserve_rows(tmp_path: Path) -> None:
     try:
         assert schema_status(engine, mig).state == SchemaState.EMPTY
         res1 = _up(engine, db_path, mig)
-        assert res1.new_revisions == ("0001_initial",)
+        assert res1.new_revisions == ("0002_human_identity",)
         assert res1.snapshot_path is None
         assert schema_status(engine, mig).up_to_date
 
@@ -69,7 +69,7 @@ def test_alembic_upgrade_snapshot_and_preserve_rows(tmp_path: Path) -> None:
         (mig / "versions" / "0002_add_note.py").write_text(
             "from alembic import op\n"
             "revision = \x270002_add_note\x27\n"
-            "down_revision = \x270001_initial\x27\n"
+            "down_revision = \x270002_human_identity\x27\n"
             "branch_labels = None\n"
             "depends_on = None\n"
             "def upgrade():\n"
@@ -80,10 +80,10 @@ def test_alembic_upgrade_snapshot_and_preserve_rows(tmp_path: Path) -> None:
         )
         assert schema_status(engine, mig).state == SchemaState.BEHIND
         res2 = _up(engine, db_path, mig)
-        assert res2.previous_revisions == ("0001_initial",)
+        assert res2.previous_revisions == ("0002_human_identity",)
         assert res2.new_revisions == ("0002_add_note",)
         assert res2.snapshot_path is not None and res2.snapshot_path.is_file()
-        assert verify_database_file(res2.snapshot_path) == ("0001_initial",)
+        assert verify_database_file(res2.snapshot_path) == ("0002_human_identity",)
 
         with engine.connect() as conn:
             row = conn.execute(
@@ -110,7 +110,7 @@ def test_realistic_ddl_dml_failed_upgrade_recovers_via_snapshot(tmp_path: Path) 
         (mig / "versions" / "0002_ddl_dml_boom.py").write_text(
             "from alembic import op\n"
             "revision = \x270002_ddl_dml_boom\x27\n"
-            "down_revision = \x270001_initial\x27\n"
+            "down_revision = \x270002_human_identity\x27\n"
             "branch_labels = None\n"
             "depends_on = None\n"
             "def upgrade():\n"
@@ -194,12 +194,12 @@ def test_refuses_unversioned_nonempty_future_and_divergent(tmp_path: Path) -> No
 
         # Divergent script directory (two heads) refused.
         (mig / "versions" / "0002_head_a.py").write_text(
-            "revision = \x270002_head_a\x27\ndown_revision = \x270001_initial\x27\n"
+            "revision = \x270002_head_a\x27\ndown_revision = \x270002_human_identity\x27\n"
             "def upgrade(): pass\ndef downgrade(): pass\n",
             encoding="utf-8",
         )
         (mig / "versions" / "0002_head_b.py").write_text(
-            "revision = \x270002_head_b\x27\ndown_revision = \x270001_initial\x27\n"
+            "revision = \x270002_head_b\x27\ndown_revision = \x270002_human_identity\x27\n"
             "def upgrade(): pass\ndef downgrade(): pass\n",
             encoding="utf-8",
         )
@@ -221,7 +221,7 @@ def test_restore_fault_injection_and_safety(tmp_path: Path) -> None:
     engine.dispose()
 
     snap = snapshot_sqlite_database(db_path, tmp_path / "snaps")
-    assert verify_database_file(snap) == ("0001_initial",)
+    assert verify_database_file(snap) == ("0002_human_identity",)
 
     # Missing, corrupt, and symlink snapshots refused.
     with pytest.raises(SnapshotError):
@@ -254,7 +254,7 @@ def test_restore_fault_injection_and_safety(tmp_path: Path) -> None:
         pytest.raises(OSError),
     ):
         restore_snapshot(snap, db_path, data_dir=data_dir, force=True)
-    assert verify_database_file(db_path) == ("0001_initial",)
+    assert verify_database_file(db_path) == ("0002_human_identity",)
 
     # Failure during promotion rolls back to pre-restore backup cleanly.
     call_count = {"n": 0}

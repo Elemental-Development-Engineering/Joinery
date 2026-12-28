@@ -1,6 +1,8 @@
-"""Authoritative reference-app operation metadata registry for REST, CLI, and MCP."""
+"""Authoritative reference-app operation metadata and executable bindings."""
 
 from __future__ import annotations
+
+from typing import Any
 
 from joinery.contracts.registry import ApplicationRegistry, OperationSpec
 from joinery.errors import ErrorCode
@@ -76,6 +78,32 @@ class ProposalReceiptOut(BaseModel):
     status: str
 
 
+def _make_create_collection(m: BaseModel) -> commands.CreateCollectionCmd:
+    assert isinstance(m, CreateCollectionIn)
+    return commands.CreateCollectionCmd(title=m.title)
+
+
+def _make_update_collection(m: BaseModel) -> commands.UpdateCollectionCmd:
+    assert isinstance(m, UpdateCollectionIn)
+    return commands.UpdateCollectionCmd(collection_id=m.collection_id, title=m.title)
+
+
+def _make_create_item(m: BaseModel) -> commands.CreateItemCmd:
+    assert isinstance(m, CreateItemIn)
+    return commands.CreateItemCmd(collection_id=m.collection_id, name=m.name, note=m.note)
+
+
+def _make_update_item(m: BaseModel) -> commands.UpdateItemCmd:
+    assert isinstance(m, UpdateItemIn)
+    return commands.UpdateItemCmd(
+        item_id=m.item_id, collection_id=m.collection_id, name=m.name, note=m.note
+    )
+
+
+def _approve_lifecycle(svc: Any, proposal_id: str, **kw: Any) -> Any:
+    return svc.approve(proposal_id, **kw)
+
+
 def build_application_registry() -> ApplicationRegistry:
     reg = ApplicationRegistry()
     reg.register(
@@ -90,6 +118,7 @@ def build_application_registry() -> ApplicationRegistry:
             required_scopes=("items:read",),
             supports_idempotency=False,
             supports_dry_run=False,
+            query_handler=commands.list_collections,
         )
     )
     reg.register(
@@ -104,6 +133,7 @@ def build_application_registry() -> ApplicationRegistry:
             required_scopes=("items:read",),
             supports_idempotency=False,
             supports_dry_run=False,
+            query_handler=commands.list_items,
         )
     )
     reg.register(
@@ -116,7 +146,7 @@ def build_application_registry() -> ApplicationRegistry:
             output_model=CollectionOut,
             required_scopes=("items:write",),
             human_only=True,
-            command_factory=lambda m: commands.CreateCollectionCmd(title=m.title),  # type: ignore[attr-defined]
+            command_factory=_make_create_collection,
             error_codes=(
                 ErrorCode.UNAUTHENTICATED,
                 ErrorCode.FORBIDDEN,
@@ -137,6 +167,7 @@ def build_application_registry() -> ApplicationRegistry:
             required_scopes=("items:write",),
             requires_expected_revision=True,
             may_require_review=True,
+            command_factory=_make_update_collection,
             error_codes=(
                 ErrorCode.UNAUTHENTICATED,
                 ErrorCode.FORBIDDEN,
@@ -157,6 +188,7 @@ def build_application_registry() -> ApplicationRegistry:
             input_model=CreateItemIn,
             output_model=ItemOut,
             required_scopes=("items:write",),
+            command_factory=_make_create_item,
         )
     )
     reg.register(
@@ -170,6 +202,7 @@ def build_application_registry() -> ApplicationRegistry:
             required_scopes=("items:write",),
             requires_expected_revision=True,
             may_require_review=True,
+            command_factory=_make_update_item,
             error_codes=(
                 ErrorCode.UNAUTHENTICATED,
                 ErrorCode.FORBIDDEN,
@@ -193,6 +226,7 @@ def build_application_registry() -> ApplicationRegistry:
             human_only=True,
             supports_idempotency=False,
             supports_dry_run=False,
+            lifecycle_handler=_approve_lifecycle,
         )
     )
     return reg

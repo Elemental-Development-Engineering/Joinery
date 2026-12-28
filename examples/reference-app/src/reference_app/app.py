@@ -969,7 +969,14 @@ def create_app(
     ) -> JSONResponse:
         del actor
         outcome = pipeline.run(
-            commands.UpdateCollectionCmd(collection_id=collection_id, title=body.title),
+            app_registry.build_command(
+                "collections.update",
+                {
+                    "collection_id": collection_id,
+                    "title": body.title,
+                    "expected_revision": body.expected_revision,
+                },
+            ),
             actor_revalidator=_tx_revalidator(request, mutation=True),
             request_id=_safe_request_id(request),
             options=MutationOptions(

@@ -36,6 +36,8 @@ class OperationSpec:
     supports_dry_run: bool = True
     may_require_review: bool = False
     command_factory: Callable[[BaseModel], Any] | None = None
+    query_handler: Callable[..., Any] | None = None
+    lifecycle_handler: Callable[..., Any] | None = None
     error_codes: tuple[str, ...] = (
         ErrorCode.UNAUTHENTICATED,
         ErrorCode.FORBIDDEN,
@@ -97,7 +99,19 @@ class ApplicationRegistry:
             validated = spec.input_model.model_validate(raw_input)
         except ValidationError as exc:
             raise AppError(422, ErrorCode.VALIDATION_FAILED, "Invalid operation input.") from exc
-        return spec.command_factory(validated)
+        cmd = spec.command_factory(validated)
+        if (
+            cmd.operation != spec.operation
+            or tuple(cmd.required_scopes) != spec.required_scopes
+            or bool(cmd.human_only) != spec.human_only
+            or bool(cmd.requires_expected_revision) != spec.requires_expected_revision
+        ):
+            raise AppError(
+                500,
+                ErrorCode.INTERNAL_ERROR,
+                "Registered operation metadata does not match command definition.",
+            )
+        return cmd
 
     def export_operation(self, spec: OperationSpec) -> dict[str, Any]:
         return {

@@ -166,6 +166,7 @@ class Pipeline:
         actor_revalidator: ActorRevalidator,
         request_id: str,
         options: MutationOptions | None = None,
+        operation_version: int = 1,
     ) -> MutationOutcome:
         opts = options or MutationOptions()
         key_hash: str | None = None
@@ -305,7 +306,7 @@ class Pipeline:
                         command,
                         staged,
                         expected_revision=opts.expected_revision,
-                        operation_version=1,
+                        operation_version=operation_version,
                     )
                     pid = str(filed.get("proposal_id", ""))
                     self._audit.append(

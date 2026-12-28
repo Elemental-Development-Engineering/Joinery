@@ -232,15 +232,7 @@ class PipelineProposalFiler:
         operation_version: int = 1,
     ) -> dict[str, Any]:
         payload = command.fingerprint_payload()
-        expected_rev = (
-            expected_revision
-            if expected_revision is not None
-            else (
-                staged.revision - 1
-                if command.requires_expected_revision and staged.revision is not None
-                else None
-            )
-        )
+        expected_rev = expected_revision
         op = ProposalOperation(
             op_id=command.operation,
             version=operation_version,

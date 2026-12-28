@@ -85,6 +85,17 @@ class SqliteIdempotencyStore:
             },
         )
 
+    def purge_expired(self, conn: Connection, *, now: float, limit: int = 25) -> int:
+        res = conn.execute(
+            text(
+                "DELETE FROM idempotency_records WHERE rowid IN ("
+                "  SELECT rowid FROM idempotency_records WHERE expires_at <= :ts LIMIT :lim"
+                ")"
+            ),
+            {"ts": now, "lim": limit},
+        )
+        return int(res.rowcount or 0)
+
 
 class SqliteAuditStore:
     def append(self, conn: Connection, event: AuditEvent) -> None:

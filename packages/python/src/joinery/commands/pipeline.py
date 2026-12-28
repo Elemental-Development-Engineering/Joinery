@@ -52,6 +52,7 @@ class CommandResult:
     revision: int | None
     payload: dict[str, Any]
     resource_id: str | None = None
+    replay_result: dict[str, Any] | None = None
     audit_summary: dict[str, Any] = field(default_factory=dict)
     allowed_audit_keys: frozenset[str] = field(default_factory=frozenset)
 
@@ -274,22 +275,12 @@ class Pipeline:
                             dry_run=True,
                             review_required=True,
                         )
-                    if self._proposals is None:
-                        tx.rollback()
-                        raise AppError(
-                            409,
-                            ErrorCode.REVIEW_REQUIRED,
-                            "This operation requires human review before committing.",
-                        )
-                    filed = self._proposals.file_proposal(ctx, command, staged)
-                    tx.commit()
-                    return MutationOutcome(
-                        operation=command.operation,
-                        result=filed,
-                        entity_type=staged.entity_type,
-                        entity_id=staged.entity_id,
-                        revision=staged.revision,
-                        review_required=True,
+                    # J2-C: proposal filing stays disabled until J2-D adds full audit/idempotency.
+                    tx.rollback()
+                    raise AppError(
+                        409,
+                        ErrorCode.REVIEW_REQUIRED,
+                        "This operation requires human review before committing.",
                     )
 
                 # 7. Dry-run explicitly rolls back the ENTIRE outer write transaction
@@ -325,8 +316,19 @@ class Pipeline:
                 if self._search is not None:
                     self._search.index_change(ctx, staged)
 
-                # 10. Atomic replay-safe idempotency persistence
+                # 10. Atomic replay-safe idempotency persistence + normal-operation bounded cleanup
+                if self._idempotency is not None:
+                    self._idempotency.purge_expired(conn, now=now, limit=25)
                 if key_hash is not None and self._idempotency is not None:
+                    replay_payload = (
+                        dict(staged.replay_result)
+                        if staged.replay_result is not None
+                        else {
+                            "entity_type": staged.entity_type,
+                            "id": staged.entity_id,
+                            "revision": staged.revision,
+                        }
+                    )
                     self._idempotency.store(
                         conn,
                         IdempotencyRecord(
@@ -339,7 +341,7 @@ class Pipeline:
                             entity_id=staged.entity_id,
                             entity_revision=staged.revision,
                             resource_id=staged.resource_id,
-                            result=dict(staged.payload),
+                            result=replay_payload,
                             expires_at=now + opts.idempotency_ttl_seconds,
                         ),
                     )

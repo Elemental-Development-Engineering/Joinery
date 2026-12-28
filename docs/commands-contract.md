@@ -17,3 +17,8 @@ All operations run inside a single SQLite `BEGIN IMMEDIATE` write transaction:
 - Audit reading requires explicit human-only **`audit:read`** capability (`owner` only) and unrestricted resource access.
 - Canonical user content lives in application tables; audit summaries avoid duplicating free-text content.
 - Audit events are **application-level append-only** (not tamper-proof against a trusted host operator with raw database access).
+
+## Replay-safe receipt & retention (J2C-R07..R09)
+- Idempotency records persist `CommandResult.replay_result` (defaulting to the minimal structural receipt `{entity_type, id, revision}`), never the full unfiltered command payload.
+- Bounded expired-idempotency cleanup (`limit=25`) runs inside successful ordinary mutation transactions (never on dry-runs or replays).
+- In J2-C, review-required non-dry-run operations always roll back and return `409 REVIEW_REQUIRED` even if a `ProposalFiler` is attached; full proposal filing is deferred to J2-D.

@@ -60,6 +60,8 @@ class IdempotencyStore(Protocol):
 
     def store(self, conn: Connection, record: IdempotencyRecord) -> None: ...
 
+    def purge_expired(self, conn: Connection, *, now: float, limit: int = 25) -> int: ...
+
 
 def validate_idempotency_key(raw_key: str) -> str:
     key = raw_key.strip()

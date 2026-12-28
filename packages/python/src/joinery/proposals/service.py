@@ -325,15 +325,7 @@ class ProposalService:
                         if cmd.human_only:
                             require_human_actor(exec_actor)
                         require_scopes(exec_actor, cmd.required_scopes)
-                        if self._review_policy is not None and (
-                            self._review_policy.evaluate(exec_actor, cmd, None)
-                            == ReviewDecision.DENY
-                        ):
-                            raise AppError(
-                                403,
-                                ErrorCode.FORBIDDEN,
-                                "Operation is denied by current application policy.",
-                            )
+
                         target_rid = cmd.target_resource_id()
                         if target_rid is not None:
                             require_resource_access(exec_actor, target_rid)
@@ -355,6 +347,18 @@ class ProposalService:
                                     "Proposal revision precondition is stale.",
                                 )
                         staged = cmd.execute(exec_ctx)
+                        if self._review_policy is not None:
+                            dec = str(self._review_policy.evaluate(exec_actor, cmd, staged))
+                            if dec not in (
+                                ReviewDecision.ALLOW_DIRECT.value,
+                                ReviewDecision.REQUIRE_REVIEW.value,
+                            ):
+                                raise AppError(
+                                    403,
+                                    ErrorCode.FORBIDDEN,
+                                    "Operation is denied by current application policy.",
+                                )
+                        enriched_summary = {**staged.audit_summary, "reviewer_id": reviewer.id}
                         self._audit.append(
                             conn,
                             build_audit_event(
@@ -364,9 +368,11 @@ class ProposalService:
                                 entity_type=staged.entity_type,
                                 entity_id=staged.entity_id,
                                 entity_revision=staged.revision,
-                                summary=staged.audit_summary,
+                                summary=enriched_summary,
                                 occurred_at=now,
-                                allowed_summary_keys=staged.allowed_audit_keys,
+                                allowed_summary_keys=(
+                                    staged.allowed_audit_keys | frozenset({"reviewer_id"})
+                                ),
                                 proposal_id=proposal_id,
                             ),
                         )

@@ -228,6 +228,7 @@ class Pipeline:
                             entity_id=existing.entity_id,
                             revision=existing.entity_revision,
                             replayed=True,
+                            review_required=(existing.entity_type == "proposal"),
                         )
 
                 # 4. Optimistic concurrency precondition
@@ -261,7 +262,12 @@ class Pipeline:
                 if self._review is not None:
                     if hasattr(self._review, "evaluate"):
                         decision = self._review.evaluate(actor, command, staged)
-                        if str(decision) == "DENY":
+                        dec_str = str(decision)
+                        if dec_str == "ALLOW_DIRECT":
+                            needs_review = False
+                        elif dec_str == "REQUIRE_REVIEW":
+                            needs_review = True
+                        else:
                             savepoint.rollback()
                             tx.rollback()
                             raise AppError(
@@ -269,7 +275,6 @@ class Pipeline:
                                 ErrorCode.FORBIDDEN,
                                 "Operation is denied by application policy.",
                             )
-                        needs_review = str(decision) == "REQUIRE_REVIEW"
                     else:
                         needs_review = self._review.requires_review(actor, command, staged)
                 if needs_review:

@@ -1067,8 +1067,8 @@ def create_app(
             rec = proposals_store.get(conn, proposal_id)
         if rec is None:
             raise AppError(404, ErrorCode.NOT_FOUND, "Proposal not found.")
-        for rid in rec.resource_ids:
-            require_resource_access(actor, rid)
+        if not ref_proposals.can_view_proposal(actor, rec):
+            raise AppError(403, ErrorCode.FORBIDDEN, "Not authorized to view this proposal.")
         return ref_proposals.format_proposal(rec)
 
     @app.post("/api/v1/proposals", status_code=202)

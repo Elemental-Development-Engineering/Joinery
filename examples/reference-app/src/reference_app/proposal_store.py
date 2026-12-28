@@ -266,11 +266,18 @@ class PipelineProposalFiler:
         }
 
 
+def can_view_proposal(actor: Actor, rec: ProposalRecord) -> bool:
+    is_reviewer = actor.kind == ActorKind.USER and "proposals:review" in actor.scopes
+    is_submitter = actor.kind.value == rec.submitter_kind and actor.id == rec.submitter_id
+    if not (is_reviewer or is_submitter):
+        return False
+    return all(actor.can_access_resource(rid) for rid in rec.resource_ids)
+
+
 def list_authorized_proposals(
     engine: Engine, actor: Actor, *, status: str | None = None, limit: int = 50
 ) -> list[dict[str, Any]]:
     bounded = max(1, min(limit, 100))
-    is_reviewer = actor.kind == ActorKind.USER and "proposals:review" in actor.scopes
     with engine.connect() as conn:
         if status:
             rows = (
@@ -279,7 +286,7 @@ def list_authorized_proposals(
                         "SELECT id, status, submitter_id, submitter_kind, credential_id, "
                         "sponsor_id, operations_json, resource_ids_json, rationale, "
                         "review_rationale, reviewer_id, created_at, reviewed_at "
-                        "FROM proposals WHERE status = :st ORDER BY created_at DESC"
+                        "FROM proposals WHERE status = :st ORDER BY created_at DESC LIMIT 200"
                     ),
                     {"st": status},
                 )
@@ -293,7 +300,7 @@ def list_authorized_proposals(
                         "SELECT id, status, submitter_id, submitter_kind, credential_id, "
                         "sponsor_id, operations_json, resource_ids_json, rationale, "
                         "review_rationale, reviewer_id, created_at, reviewed_at "
-                        "FROM proposals ORDER BY created_at DESC"
+                        "FROM proposals ORDER BY created_at DESC LIMIT 200"
                     )
                 )
                 .mappings()
@@ -302,10 +309,7 @@ def list_authorized_proposals(
     out: list[dict[str, Any]] = []
     for r in rows:
         rec = _row_to_record(r)
-        is_submitter = actor.kind.value == rec.submitter_kind and actor.id == rec.submitter_id
-        if not (is_reviewer or is_submitter):
-            continue
-        if not all(actor.can_access_resource(rid) for rid in rec.resource_ids):
+        if not can_view_proposal(actor, rec):
             continue
         out.append(format_proposal(rec))
         if len(out) >= bounded:

@@ -239,7 +239,7 @@ def issue_credential(
     ts = time.time() if now is None else now
     expires_at = ts + ttl_seconds
     with engine.connect().execution_options(**WRITE_OPTIONS) as conn, conn.begin():
-        _require_manager_in_tx(conn, actor_id, role_scopes)
+        _mgr_scopes, manager_resources = _require_manager_in_tx(conn, actor_id, role_scopes)
         row = (
             conn.execute(
                 text(
@@ -262,6 +262,20 @@ def issue_credential(
             )
         sponsor_scopes = role_scopes.get(str(row["sponsor_role"])) or frozenset()
         agent_scopes = _decode_set(row["agent_scopes"]) or frozenset()
+        agent_resources = _decode_set(row["agent_resources"])
+        sponsor_resources = _decode_set(row["sponsor_resources"])
+        validate_agent_grants_within_sponsor(
+            requested_scopes=agent_scopes,
+            requested_resources=agent_resources,
+            sponsor_scopes=sponsor_scopes,
+            sponsor_resources=sponsor_resources,
+        )
+        validate_agent_grants_within_sponsor(
+            requested_scopes=agent_scopes,
+            requested_resources=agent_resources,
+            sponsor_scopes=_mgr_scopes,
+            sponsor_resources=manager_resources,
+        )
         max_allowed = agent_scopes & sponsor_scopes
         if scopes is None:
             effective_cred_scopes = max_allowed
@@ -332,13 +346,15 @@ def rotate_credential(
     ts = time.time() if now is None else now
     expires_at = ts + ttl_seconds
     with engine.connect().execution_options(**WRITE_OPTIONS) as conn, conn.begin():
-        _require_manager_in_tx(conn, actor_id, role_scopes)
+        _mgr_scopes, manager_resources = _require_manager_in_tx(conn, actor_id, role_scopes)
         old = (
             conn.execute(
                 text(
                     "SELECT c.scopes_json, c.revoked_at, "
                     "a.disabled AS agent_disabled, a.scopes_json AS agent_scopes, "
-                    "u.disabled AS sponsor_disabled, u.role AS sponsor_role "
+                    "a.resource_grants_json AS agent_resources, "
+                    "u.disabled AS sponsor_disabled, u.role AS sponsor_role, "
+                    "u.resource_grants_json AS sponsor_resources "
                     "FROM agent_credentials c "
                     "JOIN agents a ON a.id = c.agent_id "
                     "JOIN users u ON u.id = a.sponsor_id "
@@ -359,7 +375,22 @@ def rotate_credential(
             )
         sponsor_scopes = role_scopes.get(str(old["sponsor_role"])) or frozenset()
         agent_scopes = _decode_set(old["agent_scopes"]) or frozenset()
-        old_scopes = _decode_set(old["scopes_json"]) or agent_scopes
+        agent_resources = _decode_set(old["agent_resources"])
+        sponsor_resources = _decode_set(old["sponsor_resources"])
+        validate_agent_grants_within_sponsor(
+            requested_scopes=agent_scopes,
+            requested_resources=agent_resources,
+            sponsor_scopes=sponsor_scopes,
+            sponsor_resources=sponsor_resources,
+        )
+        validate_agent_grants_within_sponsor(
+            requested_scopes=agent_scopes,
+            requested_resources=agent_resources,
+            sponsor_scopes=_mgr_scopes,
+            sponsor_resources=manager_resources,
+        )
+        decoded_old = _decode_set(old["scopes_json"])
+        old_scopes = agent_scopes if decoded_old is None else decoded_old
         bounded = old_scopes & agent_scopes & sponsor_scopes
         conn.execute(
             text("UPDATE agent_credentials SET revoked_at = :ts WHERE id = :cid"),

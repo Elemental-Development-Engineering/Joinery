@@ -121,13 +121,11 @@ def validate_agent_grants_within_sponsor(
     sponsor_resources: frozenset[str] | None,
 ) -> None:
     """Reject agent or credential grants that exceed the sponsoring human authority."""
-    excess_scopes = sorted(requested_scopes - sponsor_scopes)
-    if excess_scopes:
+    if not requested_scopes.issubset(sponsor_scopes):
         raise AppError(
             403,
             ErrorCode.INSUFFICIENT_SCOPE,
             "Requested agent scopes exceed sponsor authority.",
-            details={"excess_scopes": excess_scopes},
         )
     if sponsor_resources is not None:
         if requested_resources is None:
@@ -136,13 +134,11 @@ def validate_agent_grants_within_sponsor(
                 ErrorCode.FORBIDDEN,
                 "Requested unrestricted resource access exceeds sponsor authority.",
             )
-        excess_res = sorted(requested_resources - sponsor_resources)
-        if excess_res:
+        if not requested_resources.issubset(sponsor_resources):
             raise AppError(
                 403,
                 ErrorCode.FORBIDDEN,
                 "Requested resource grants exceed sponsor authority.",
-                details={"excess_resources": excess_res},
             )
 
 

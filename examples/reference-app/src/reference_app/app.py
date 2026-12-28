@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -62,7 +61,6 @@ MIGRATIONS_DIR = Path(os.environ.get("JOINERY_MIGRATIONS_DIR", str(APP_ROOT / "m
 
 DEFAULT_COOKIE_NAME = "reference_app_session"
 AUTH_BODY_MAX_BYTES = 8192
-_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _FORBIDDEN_QUERY_CREDS = frozenset({"token", "access_token", "api_key"})
 
 ROLE_SCOPES: dict[str, frozenset[str]] = {
@@ -113,9 +111,7 @@ class IssueCredentialBody(BaseModel):
 
 
 def _safe_request_id(request: Request) -> str:
-    raw = request.headers.get("x-request-id", "")
-    if _SAFE_REQUEST_ID_RE.fullmatch(raw):
-        return raw
+    del request
     return uuid.uuid4().hex
 
 
@@ -528,6 +524,11 @@ def create_app(
 
     @app.post("/api/v1/setup", status_code=201)
     def setup_claim(body: SetupBody, request: Request, response: Response) -> dict[str, Any]:
+        has_bearer, _ = extract_bearer_token(request.scope["headers"])
+        if has_bearer:
+            raise AppError(
+                401, ErrorCode.UNAUTHENTICATED, "Bearer credentials are not accepted on setup."
+            )
         _require_same_origin(request)
         client_key = request.client.host if request.client else "unknown"
         gwait = global_limiter.consume("__global__")
@@ -564,6 +565,11 @@ def create_app(
 
     @app.post("/api/v1/auth/login")
     def login(body: LoginBody, request: Request, response: Response) -> dict[str, Any]:
+        has_bearer, _ = extract_bearer_token(request.scope["headers"])
+        if has_bearer:
+            raise AppError(
+                401, ErrorCode.UNAUTHENTICATED, "Bearer credentials are not accepted on login."
+            )
         _require_same_origin(request)
         client_key = request.client.host if request.client else "unknown"
         gwait = global_limiter.consume("__global__")

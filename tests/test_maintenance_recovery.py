@@ -70,7 +70,7 @@ def test_successful_migration_and_restore_clear_maintenance_record(tmp_path: Pat
     restore_snapshot(snap, db_path, data_dir=data_dir, script_location=mig, force=True)
     assert read_maintenance_record(data_dir) is None
     assert not maintenance_record_path(data_dir).exists()
-    assert verify_database_file(db_path) == ("0001_initial",)
+    assert verify_database_file(db_path) == ("0002_human_identity",)
 
 
 def test_interrupted_migration_blocks_startup_and_recovers_offline(tmp_path: Path) -> None:
@@ -85,7 +85,7 @@ def test_interrupted_migration_blocks_startup_and_recovers_offline(tmp_path: Pat
                 text("INSERT INTO collections (id, title) VALUES (\x27c1\x27, \x27Safe\x27)")
             )
         (mig / "versions" / "0002_fail.py").write_text(
-            "revision = \x270002_fail\x27\ndown_revision = \x270001_initial\x27\n"
+            "revision = \x270002_fail\x27\ndown_revision = \x270002_human_identity\x27\n"
             "def upgrade():\n    raise RuntimeError(\x27mid-migration error\x27)\n"
             "def downgrade():\n    pass\n",
             encoding="utf-8",
@@ -101,7 +101,7 @@ def test_interrupted_migration_blocks_startup_and_recovers_offline(tmp_path: Pat
     assert rec.snapshot_path is not None
 
     # Normal startup must fail closed while maintenance record is pending.
-    app_blocked = create_app(data_dir, api_token="tok", migrations_dir=mig)
+    app_blocked = create_app(data_dir, migrations_dir=mig)
     with pytest.raises(MaintenancePendingError, match="Offline recovery"), TestClient(app_blocked):
         pass
 
@@ -112,13 +112,11 @@ def test_interrupted_migration_blocks_startup_and_recovers_offline(tmp_path: Pat
     )
     assert read_maintenance_record(data_dir) is None
 
-    app_ok = create_app(data_dir, api_token="tok", migrations_dir=mig)
+    app_ok = create_app(data_dir, migrations_dir=mig)
     with TestClient(app_ok) as client:
         assert client.get("/readyz").status_code == 200
-        cols = client.get("/api/v1/collections", headers={"Authorization": "Bearer tok"}).json()[
-            "items"
-        ]
-        assert [c["title"] for c in cols] == ["Safe"]
+        with app_ok.state.engine.connect() as conn:
+            assert [r[0] for r in conn.execute(text("SELECT title FROM collections"))] == ["Safe"]
 
 
 def test_interrupted_restore_promotion_keeps_record_and_pre_restore_state(tmp_path: Path) -> None:
@@ -154,7 +152,7 @@ def test_interrupted_restore_promotion_keeps_record_and_pre_restore_state(tmp_pa
     assert rec is not None and rec.operation == "restore"
     assert rec.snapshot_path is not None and Path(rec.snapshot_path).is_file()
 
-    app = create_app(data_dir, api_token="tok", migrations_dir=mig)
+    app = create_app(data_dir, migrations_dir=mig)
     with pytest.raises(MaintenancePendingError), TestClient(app):
         pass
 
@@ -180,7 +178,7 @@ def test_sigkill_during_migration_bypasses_exceptions_and_recovers(tmp_path: Pat
     (mig / "versions" / "0002_hang.py").write_text(
         "import time\n"
         "revision = \x270002_hang\x27\n"
-        "down_revision = \x270001_initial\x27\n"
+        "down_revision = \x270002_human_identity\x27\n"
         "def upgrade():\n"
         "    print(\x27MIGRATING\x27, flush=True)\n"
         "    time.sleep(30)\n"
@@ -219,7 +217,7 @@ def test_sigkill_during_migration_bypasses_exceptions_and_recovers(tmp_path: Pat
     assert rec.snapshot_path is not None and Path(rec.snapshot_path).is_file()
 
     # Startup fails closed.
-    app = create_app(data_dir, api_token="tok", migrations_dir=mig)
+    app = create_app(data_dir, migrations_dir=mig)
     with pytest.raises(MaintenancePendingError), TestClient(app):
         pass
 
@@ -235,10 +233,10 @@ def test_sigkill_during_migration_bypasses_exceptions_and_recovers(tmp_path: Pat
             time.sleep(0.05)
 
     assert read_maintenance_record(data_dir) is None
-    app_ok = create_app(data_dir, api_token="tok", migrations_dir=mig)
+    app_ok = create_app(data_dir, migrations_dir=mig)
     with TestClient(app_ok) as client:
         assert client.get("/readyz").status_code == 200
-        cols = client.get("/api/v1/collections", headers={"Authorization": "Bearer tok"}).json()[
-            "items"
-        ]
-        assert [c["title"] for c in cols] == ["SurvivesKill"]
+        with app_ok.state.engine.connect() as conn:
+            assert [r[0] for r in conn.execute(text("SELECT title FROM collections"))] == [
+                "SurvivesKill"
+            ]

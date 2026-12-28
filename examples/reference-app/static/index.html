@@ -12,75 +12,89 @@
       input { padding: 0.4rem 0.6rem; border: 1px solid #b8c2b5; border-radius: 4px; }
       button { padding: 0.4rem 0.8rem; background: #344532; color: #fff; border: 0; border-radius: 4px; cursor: pointer; }
       pre { background: #eef1ec; padding: 0.75rem; border-radius: 4px; overflow-x: auto; }
+      .hidden { display: none; }
     </style>
   </head>
   <body>
     <main>
       <h1>Joinery Reference App</h1>
-      <p>Synthetic collection/item service consuming <code>elemental-joinery</code>. No external scripts or telemetry.</p>
-      <div class="row">
-        <input id="token" type="password" placeholder="Bearer token" autocomplete="off" />
-        <button id="load">Load records</button>
-      </div>
-      <div class="row">
-        <input id="col-title" type="text" placeholder="New collection title" />
-        <button id="add-col">Create collection</button>
-      </div>
-      <h2>Status</h2>
-      <pre id="status">Enter a bearer token and click Load records.</pre>
-      <h2>Collections</h2>
-      <ul id="collections"></ul>
-      <h2>Items</h2>
-      <ul id="items"></ul>
+      <p>Synthetic collection/item service using <code>joinery.auth</code> human sessions. No external scripts or telemetry.</p>
+      <pre id="status">Loading status...</pre>
+      <section id="setup-panel" class="hidden">
+        <h2>First-run owner setup</h2>
+        <div class="row">
+          <input id="setup-code" type="text" placeholder="XXXX-XXXX-XXXX" />
+          <input id="setup-user" type="text" placeholder="Username" />
+          <input id="setup-name" type="text" placeholder="Display name" />
+          <input id="setup-pass" type="password" placeholder="Password (12+ chars)" />
+          <button id="setup-btn">Claim owner</button>
+        </div>
+      </section>
+      <section id="login-panel" class="hidden">
+        <h2>Sign in</h2>
+        <div class="row">
+          <input id="login-user" type="text" placeholder="Username" />
+          <input id="login-pass" type="password" placeholder="Password" />
+          <button id="login-btn">Sign in</button>
+        </div>
+      </section>
+      <section id="app-panel" class="hidden">
+        <div class="row">
+          <span id="whoami"></span>
+          <button id="logout-btn">Sign out</button>
+        </div>
+        <div class="row">
+          <input id="col-title" type="text" placeholder="New collection title" />
+          <button id="add-col">Create collection</button>
+        </div>
+        <h2>Collections</h2>
+        <ul id="collections"></ul>
+        <h2>Items</h2>
+        <ul id="items"></ul>
+      </section>
     </main>
     <script>
+      let csrfToken = "";
       const statusEl = document.getElementById("status");
-      const colsEl = document.getElementById("collections");
-      const itemsEl = document.getElementById("items");
-      function authHeaders() {
-        const tok = document.getElementById("token").value.trim();
-        return tok ? { "Authorization": "Bearer " + tok, "Content-Type": "application/json" } : { "Content-Type": "application/json" };
-      }
-      async function loadAll() {
-        const [cRes, iRes] = await Promise.all([
-          fetch("/api/v1/collections", { headers: authHeaders() }),
-          fetch("/api/v1/items", { headers: authHeaders() }),
-        ]);
-        if (!cRes.ok || !iRes.ok) {
-          statusEl.textContent = "Error: collections=" + cRes.status + " items=" + iRes.status;
-          return;
-        }
+      const show = (id, on) => document.getElementById(id).classList.toggle("hidden", !on);
+      async function loadData() {
+        const [cRes, iRes] = await Promise.all([fetch("/api/v1/collections"), fetch("/api/v1/items")]);
+        if (!cRes.ok || !iRes.ok) { statusEl.textContent = "Failed to load data."; return; }
         const cols = (await cRes.json()).items || [];
         const items = (await iRes.json()).items || [];
-        colsEl.innerHTML = "";
-        for (const c of cols) {
-          const li = document.createElement("li");
-          li.textContent = c.title + " (" + c.id + ")";
-          colsEl.appendChild(li);
-        }
-        itemsEl.innerHTML = "";
-        for (const it of items) {
-          const li = document.createElement("li");
-          li.textContent = it.name + " [" + it.collection_id + "]";
-          itemsEl.appendChild(li);
-        }
-        statusEl.textContent = "Loaded " + cols.length + " collections, " + items.length + " items.";
+        const colsEl = document.getElementById("collections"); colsEl.innerHTML = "";
+        for (const c of cols) { const li = document.createElement("li"); li.textContent = c.title + " (" + c.id + ")"; colsEl.appendChild(li); }
+        const itemsEl = document.getElementById("items"); itemsEl.innerHTML = "";
+        for (const it of items) { const li = document.createElement("li"); li.textContent = it.name + " [" + it.collection_id + "]"; itemsEl.appendChild(li); }
       }
-      document.getElementById("load").addEventListener("click", loadAll);
-      document.getElementById("add-col").addEventListener("click", async () => {
-        const title = document.getElementById("col-title").value.trim();
-        if (!title) return;
-        const res = await fetch("/api/v1/collections", {
-          method: "POST",
-          headers: authHeaders(),
-          body: JSON.stringify({ title }),
-        });
-        statusEl.textContent = "POST /api/v1/collections -> " + res.status;
-        if (res.ok) {
-          document.getElementById("col-title").value = "";
-          await loadAll();
-        }
+      async function refresh() {
+        const setup = await (await fetch("/api/v1/setup")).json();
+        if (setup.setup_required) { show("setup-panel", true); show("login-panel", false); show("app-panel", false); statusEl.textContent = "Instance unclaimed. Enter setup code."; return; }
+        const meRes = await fetch("/api/v1/auth/me");
+        if (!meRes.ok) { show("setup-panel", false); show("login-panel", true); show("app-panel", false); statusEl.textContent = "Signed out."; return; }
+        const me = await meRes.json(); csrfToken = me.csrf_token;
+        document.getElementById("whoami").textContent = "Signed in as " + me.user.display_name;
+        show("setup-panel", false); show("login-panel", false); show("app-panel", true); statusEl.textContent = "Authenticated.";
+        await loadData();
+      }
+      document.getElementById("setup-btn").addEventListener("click", async () => {
+        const res = await fetch("/api/v1/setup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ setup_code: document.getElementById("setup-code").value, username: document.getElementById("setup-user").value, display_name: document.getElementById("setup-name").value, password: document.getElementById("setup-pass").value }) });
+        statusEl.textContent = "Setup -> " + res.status; await refresh();
       });
+      document.getElementById("login-btn").addEventListener("click", async () => {
+        const res = await fetch("/api/v1/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: document.getElementById("login-user").value, password: document.getElementById("login-pass").value }) });
+        statusEl.textContent = "Login -> " + res.status; await refresh();
+      });
+      document.getElementById("logout-btn").addEventListener("click", async () => {
+        await fetch("/api/v1/auth/logout", { method: "POST", headers: { "X-CSRF-Token": csrfToken } }); csrfToken = ""; await refresh();
+      });
+      document.getElementById("add-col").addEventListener("click", async () => {
+        const title = document.getElementById("col-title").value.trim(); if (!title) return;
+        const res = await fetch("/api/v1/collections", { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken }, body: JSON.stringify({ title }) });
+        statusEl.textContent = "POST /api/v1/collections -> " + res.status;
+        if (res.ok) { document.getElementById("col-title").value = ""; await loadData(); }
+      });
+      refresh();
     </script>
   </body>
 </html>

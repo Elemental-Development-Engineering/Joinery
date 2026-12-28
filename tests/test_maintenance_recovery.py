@@ -70,7 +70,7 @@ def test_successful_migration_and_restore_clear_maintenance_record(tmp_path: Pat
     restore_snapshot(snap, db_path, data_dir=data_dir, script_location=mig, force=True)
     assert read_maintenance_record(data_dir) is None
     assert not maintenance_record_path(data_dir).exists()
-    assert verify_database_file(db_path) == ("0003_agent_identity",)
+    assert verify_database_file(db_path) == ("0004_commands_audit",)
 
 
 def test_interrupted_migration_blocks_startup_and_recovers_offline(tmp_path: Path) -> None:
@@ -85,7 +85,7 @@ def test_interrupted_migration_blocks_startup_and_recovers_offline(tmp_path: Pat
                 text("INSERT INTO collections (id, title) VALUES (\x27c1\x27, \x27Safe\x27)")
             )
         (mig / "versions" / "0002_fail.py").write_text(
-            "revision = \x270002_fail\x27\ndown_revision = \x270003_agent_identity\x27\n"
+            "revision = \x270002_fail\x27\ndown_revision = \x270004_commands_audit\x27\n"
             "def upgrade():\n    raise RuntimeError(\x27mid-migration error\x27)\n"
             "def downgrade():\n    pass\n",
             encoding="utf-8",
@@ -178,7 +178,7 @@ def test_sigkill_during_migration_bypasses_exceptions_and_recovers(tmp_path: Pat
     (mig / "versions" / "0002_hang.py").write_text(
         "import time\n"
         "revision = \x270002_hang\x27\n"
-        "down_revision = \x270003_agent_identity\x27\n"
+        "down_revision = \x270004_commands_audit\x27\n"
         "def upgrade():\n"
         "    print(\x27MIGRATING\x27, flush=True)\n"
         "    time.sleep(30)\n"

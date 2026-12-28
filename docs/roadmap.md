@@ -14,14 +14,19 @@ Follows the phased dependency gates from discovery (`J0`) through two-consumer s
 
 ## Foundation gates (`J1`–`J6`)
 
-### J1 — Skeleton, core primitives, and synthetic reference app (in review, PR #2)
+### J1 — Skeleton, core primitives, and synthetic reference app (merged to `main` @ `3dfdb8c`)
 - Pure domain-agnostic primitives (`errors`, `fs`, `storage`, `lock`, `db/{engine,migrations,readiness}`, `contracts/{actor,pagination}`).
 - App-owned **Alembic** migration integration with pre-migration SQLite snapshot, schema readiness (`EMPTY`/`BEHIND`/`UP_TO_DATE`/`UNSUPPORTED_FUTURE`/`DIVERGENT`), and rollback tests.
 - Exclusive non-predictable filesystem probes, symlink refusal, and `InstanceLock` regular-file verification + exception-safe release.
 - Synthetic `examples/reference-app/` (typed collection/item commands & queries, REST API, fail-closed auth, minimal self-contained UI listing authenticated records, non-root container consuming installed wheel, local persistent volume, loopback-only bind, restart persistence, second-container lock refusal).
 - Reproducible `make wheel-check` installing locked runtime deps into a unique temp venv outside the source tree, plus proposed CI (`docs/ci-proposed.yml`) covering lock check, lint, strict mypy, pytest, wheel install, container smoke, secret scan, and dependency/license check.
 
-### J2 — Identity, command pipeline, proposals & audit
+### J2 — Identity, command pipeline, proposals & audit (4 vertical slices)
+
+- **J2-A — Human identity & authentication (next PR):** single-use expiring owner setup/claim, Argon2id password hashing, login/logout, server-side sessions with expiration/revocation/fixation prevention, cookie security, CSRF protection, trusted Host/Origin/proxy validation, bounded rate limiting, human `Actor` resolution; replaces J1 bearer token in reference app.
+- **J2-B — Sponsored agent identity & authorization (depends on J2-A):** agent registration, human sponsorship, scoped bearer tokens (CSPRNG + SHA-256), expiration, rotation, revocation, effective permission intersection, app-owned resource ACLs.
+- **J2-C — Transactional command pipeline (depends on J2-B):** shared command boundary, authz, idempotency, optimistic concurrency, domain validation, dry-run, rollback, review hooks, audit & search-index hooks.
+- **J2-D — Human proposals & review (depends on J2-C):** typed proposals, submission, approve/reject/withdraw, stale revision check, submitter revalidation, reviewer authz, atomic apply, no agent self-approval.
 - Owner claim, private bootstrap, Argon2id sessions, CSRF, host/origin/proxy validation, rate limits, scoped agent tokens with sponsor intersection, `ActorResolver`.
 - Transaction runner (idempotency, revisions, savepoint invariants, dry-run, review hook, audit + FTS hook).
 - Generic proposal lifecycle (`PENDING`/`APPROVED`/`REJECTED`/`WITHDRAWN`), approval revalidation, atomic apply; Slipcase break-glass stays app-adapter only.

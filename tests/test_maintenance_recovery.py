@@ -24,6 +24,7 @@ from joinery.db.migrations import (
     upgrade_database,
     verify_database_file,
 )
+from joinery.lock import InstanceLock
 from sqlalchemy import text
 
 REF_SRC = Path(__file__).resolve().parent.parent / "examples" / "reference-app" / "src"
@@ -42,13 +43,19 @@ def _copy_migrations(tmp_path: Path) -> Path:
     return dest
 
 
+def _up(engine, db_path, mig, *, data_dir=None):
+    dd = data_dir or db_path.parent.parent
+    with InstanceLock(dd, holder="test") as _lk:
+        return upgrade_database(engine, db_path, mig, data_dir=dd, instance_lock=_lk)
+
+
 def test_successful_migration_and_restore_clear_maintenance_record(tmp_path: Path) -> None:
     mig = _copy_migrations(tmp_path)
     data_dir = tmp_path / "data"
     db_path = data_dir / "db" / "app.sqlite3"
     engine = create_db_engine(db_path)
     try:
-        upgrade_database(engine, db_path, mig, data_dir=data_dir)
+        _up(engine, db_path, mig, data_dir=data_dir)
         assert read_maintenance_record(data_dir) is None
         assert not maintenance_record_path(data_dir).exists()
 
@@ -72,7 +79,7 @@ def test_interrupted_migration_blocks_startup_and_recovers_offline(tmp_path: Pat
     db_path = data_dir / "db" / "reference.sqlite3"
     engine = create_db_engine(db_path)
     try:
-        upgrade_database(engine, db_path, mig, data_dir=data_dir)
+        _up(engine, db_path, mig, data_dir=data_dir)
         with engine.connect().execution_options(**WRITE_OPTIONS) as conn, conn.begin():
             conn.execute(
                 text("INSERT INTO collections (id, title) VALUES (\x27c1\x27, \x27Safe\x27)")
@@ -84,7 +91,7 @@ def test_interrupted_migration_blocks_startup_and_recovers_offline(tmp_path: Pat
             encoding="utf-8",
         )
         with pytest.raises(MigrationError):
-            upgrade_database(engine, db_path, mig, data_dir=data_dir)
+            _up(engine, db_path, mig, data_dir=data_dir)
     finally:
         engine.dispose()
 
@@ -119,7 +126,7 @@ def test_interrupted_restore_promotion_keeps_record_and_pre_restore_state(tmp_pa
     data_dir = tmp_path / "data"
     db_path = data_dir / "db" / "reference.sqlite3"
     engine = create_db_engine(db_path)
-    upgrade_database(engine, db_path, mig, data_dir=data_dir)
+    _up(engine, db_path, mig, data_dir=data_dir)
     with engine.connect().execution_options(**WRITE_OPTIONS) as conn, conn.begin():
         conn.execute(
             text("INSERT INTO collections (id, title) VALUES (\x27c1\x27, \x27KeepOrig\x27)")
@@ -163,7 +170,7 @@ def test_sigkill_during_migration_bypasses_exceptions_and_recovers(tmp_path: Pat
     data_dir = tmp_path / "data"
     db_path = data_dir / "db" / "reference.sqlite3"
     engine = create_db_engine(db_path)
-    upgrade_database(engine, db_path, mig, data_dir=data_dir)
+    _up(engine, db_path, mig, data_dir=data_dir)
     with engine.connect().execution_options(**WRITE_OPTIONS) as conn, conn.begin():
         conn.execute(
             text("INSERT INTO collections (id, title) VALUES (\x27c1\x27, \x27SurvivesKill\x27)")
@@ -186,9 +193,11 @@ def test_sigkill_during_migration_bypasses_exceptions_and_recovers(tmp_path: Pat
         "from pathlib import Path; "
         "from joinery.db.engine import create_db_engine; "
         "from joinery.db.migrations import upgrade_database; "
+        "from joinery.lock import InstanceLock; "
         f"dd = Path({str(data_dir)!r}); db = Path({str(db_path)!r}); mig = Path({str(mig)!r}); "
         "eng = create_db_engine(db); "
-        "upgrade_database(eng, db, mig, data_dir=dd)"
+        "lk = InstanceLock(dd, holder=\x27sigkill-test\x27); lk.acquire(); "
+        "upgrade_database(eng, db, mig, data_dir=dd, instance_lock=lk)"
     )
     proc = subprocess.Popen(
         [sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True

@@ -76,7 +76,13 @@ def create_app(
             lock.acquire()
         try:
             assert_no_pending_maintenance(resolved_dir)
-            upgrade_database(engine, db_path, resolved_migrations, data_dir=resolved_dir)
+            upgrade_database(
+                engine,
+                db_path,
+                resolved_migrations,
+                data_dir=resolved_dir,
+                instance_lock=lock,
+            )
             yield
         finally:
             engine.dispose()

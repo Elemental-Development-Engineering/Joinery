@@ -196,7 +196,18 @@ class ProposalService:
                                     ErrorCode.REVISION_CONFLICT,
                                     "Record revision does not match expected revision.",
                                 )
-                        cmd.execute(ctx)
+                        staged = cmd.execute(ctx)
+                        if self._review_policy is not None:
+                            dec = str(self._review_policy.evaluate(actor, cmd, staged))
+                            if dec not in (
+                                ReviewDecision.ALLOW_DIRECT.value,
+                                ReviewDecision.REQUIRE_REVIEW.value,
+                            ):
+                                raise AppError(
+                                    403,
+                                    ErrorCode.FORBIDDEN,
+                                    "Operation is denied by application policy.",
+                                )
                 finally:
                     sp.rollback()
 

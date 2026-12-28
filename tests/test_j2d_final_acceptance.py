@@ -136,6 +136,12 @@ def test_staged_result_dependent_deny_policy_blocks_approval(tmp_path: Path) -> 
                     return ReviewDecision.DENY
                 return ReviewDecision.ALLOW_DIRECT
 
+        svc_allow = ProposalService(
+            app.state.engine,
+            store=ref_proposals.SqliteProposalStore(),
+            registry=ref_proposals.build_registry(),
+            audit_store=ref_cmd_store.SqliteAuditStore(),
+        )
         svc = ProposalService(
             app.state.engine,
             store=ref_proposals.SqliteProposalStore(),
@@ -143,7 +149,7 @@ def test_staged_result_dependent_deny_policy_blocks_approval(tmp_path: Path) -> 
             audit_store=ref_cmd_store.SqliteAuditStore(),
             review_policy=StagedDenyPolicy(),
         )
-        sub_res = svc.submit(
+        sub_res = svc_allow.submit(
             (
                 ProposalOperation(
                     op_id="collections.update",

@@ -297,7 +297,15 @@ class Pipeline:
                             ErrorCode.REVIEW_REQUIRED,
                             "This operation requires human review before committing.",
                         )
-                    filed = self._proposals.file_proposal(ctx, command, staged)
+                    try:
+                        filed = self._proposals.file_proposal(
+                            ctx,
+                            command,
+                            staged,
+                            expected_revision=opts.expected_revision,  # type: ignore[call-arg]
+                        )
+                    except TypeError:
+                        filed = self._proposals.file_proposal(ctx, command, staged)
                     pid = str(filed.get("proposal_id", ""))
                     self._audit.append(
                         conn,

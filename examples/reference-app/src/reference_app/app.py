@@ -40,7 +40,7 @@ from joinery.auth import (
     verify_password,
 )
 from joinery.commands import MutationOptions, Pipeline
-from joinery.contracts.actor import Actor
+from joinery.contracts.actor import Actor, ActorKind
 from joinery.db.engine import create_db_engine
 from joinery.db.maintenance import assert_no_pending_maintenance, read_maintenance_record
 from joinery.db.migrations import SchemaState, schema_status, upgrade_database
@@ -54,6 +54,7 @@ from sqlalchemy import text
 
 from . import agents as ref_agents
 from . import auth as ref_auth
+from . import capabilities as ref_caps
 from . import command_store as ref_cmd_store
 from . import commands
 from . import proposal_store as ref_proposals
@@ -241,6 +242,7 @@ def create_app(
         allow_human_self_review=False,
         clock=clock,
     )
+    app_registry = ref_caps.build_application_registry()
     pipeline = Pipeline(
         engine,
         audit_store=ref_cmd_store.SqliteAuditStore(),
@@ -899,6 +901,14 @@ def create_app(
         if actor.resource_grants is not None:
             raise AppError(403, ErrorCode.FORBIDDEN, "Audit history requires unrestricted access.")
         return actor
+
+    @app.get("/api/v1/capabilities")
+    def get_capabilities(request: Request) -> dict[str, Any]:
+        actor = _resolve_request_actor(request, mutation=False)
+        return app_registry.export_catalog(
+            include_human_only=(actor.kind == ActorKind.USER),
+            actor_scopes=actor.scopes,
+        )
 
     @app.get("/api/v1/audit")
     def get_audit(

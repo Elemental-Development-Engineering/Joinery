@@ -285,7 +285,7 @@ def create_app(
             if acquire_lock:
                 lock.release()
 
-    app = FastAPI(title="Joinery Reference App", version="0.1.0rc1", lifespan=lifespan)
+    app = FastAPI(title="Joinery Reference App", version="0.1.0rc2", lifespan=lifespan)
     app.state.engine = engine
     app.state.data_dir = resolved_dir
     app.state.lock = lock

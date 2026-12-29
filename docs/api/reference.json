@@ -395,7 +395,7 @@
   },
   "info": {
     "title": "Joinery Reference App",
-    "version": "0.1.0rc1"
+    "version": "0.1.0rc2"
   },
   "openapi": "3.1.0",
   "paths": {

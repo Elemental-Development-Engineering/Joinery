@@ -13,7 +13,7 @@
 
 | Surface | Candidate target | Boundary |
 |---|---|---|
-| Python | 0.1.0rc1, CPython 3.12, Linux amd64 | core lock, reference web + images lock |
+| Python | 0.1.0rc2, CPython 3.12, Linux amd64 | core lock, reference web + images lock |
 | UI | 0.1.0-rc.1, React 19, TypeScript 5.9 | independent private npm tarball |
 | MCP | SDK 2.3.0, stateless Streamable HTTP | /mcp disabled by default |
 | Reference database | 0007_media | prior 0006_search_fts with app-owned upgrade and pre-upgrade snapshot |

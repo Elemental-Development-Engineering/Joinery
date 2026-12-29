@@ -1,4 +1,4 @@
-# Joinery 0.1.0rc1 • private candidate
+# Joinery 0.1.0rc2 • private candidate
 
 This is a review candidate. No publication, consumer changes or operational adoption are authorized by this document. Keep the exact commit, both packaged artifacts, SHA256SUMS and test receipt together. Checksums identify local outputs and provide no signature or provenance guarantee.
 
@@ -28,3 +28,15 @@ The optional local installer accepts an existing full image ID and unused joiner
 ## Remaining acceptance
 
 Hosted CI on the actual PR, real Hermes/rootless hardware, arm64, assistive-technology review, peak memory on two simultaneous 40 MP decodes, HEIC fixtures and native-library notices remain separate checks. The benchmark reports synthetic TestClient times and process RSS. The license inventory detects missing declarations for installed runtime distributions and UI dependencies. It does not replace legal review, a vulnerability audit, or base-image scanning. The optional HEIC extra is outside the default runtime SBOM. Consumer authorization callbacks, job polling and scheduling, retention, encrypted storage, egress controls, DNS deadlines and fault recovery remain deployment responsibilities. Never expose an archive restore or raw digest lookup as an agent tool.
+
+## RC2 follow-up
+
+The original RC1 SHA remains the base of the follow-up branches. The UI package is unchanged at 0.1.0-rc.1. Re-run the packaged browser drill with Python Playwright, Chromium at /usr/bin/chromium, curl, Docker, a free loopback port 18200 and a locally built image. The installer is Linux-specific and uses a random volume ownership label.
+
+```sh
+python scripts/browser_acceptance.py "$(docker image inspect --format '{{.Id}}' joinery-ref:smoke)"
+```
+
+Use the image of the checkout under test. The drill installs onto a new disposable volume, rejects a second install, checks setup permissions and disabled MCP, recreates the instance with opt-in, claims the owner through the UI and submits proposals through the installed agent CLI. A human approves one and rejects a second after credential rotation invalidates it. It tests revocation and the offline doctor, then removes its synthetic container and volume. Keep the browser host isolated. No real credentials are needed.
+
+TLS tests require OpenSSL to make ephemeral certificates. Only the DNS answers and numeric destination routing are substituted. The socket connects exclusively to loopback with real certificate and hostname verification. No external sites are used. The queue worker processes one private integrity check per invocation. Polling and production worker supervision remain application responsibilities.

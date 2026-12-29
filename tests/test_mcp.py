@@ -119,3 +119,63 @@ def test_openapi(tmp_path):
 
     snapshot = Path(__file__).parents[1] / "docs/api/reference.json"
     assert create_app(tmp_path).openapi() == json.loads(snapshot.read_text())
+
+
+def test_delayed_body_cannot_reuse_revoked_grant(tmp_path):
+    import json
+
+    app = create_app(tmp_path, cookie_config=DEV_COOKIE, enable_mcp=True)
+    with TestClient(app) as owner:
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": _claim(owner, tmp_path)}
+
+        def post(path, data):
+            response = owner.post("/api/v1/" + path, headers=headers, json=data)
+            response.raise_for_status()
+            return response.json()
+
+        cid = post("collections", {"title": "Private"})["id"]
+        aid = post(
+            "agents", {"name": "Delayed", "scopes": ["items:read"], "resource_grants": [cid]}
+        )["id"]
+        path = f"agents/{aid}/credentials"
+        cred = post(path, {})
+        bearer = ("Bearer " + cred["token"]).encode()
+        endpoint = next(r.app for r in app.routes if getattr(r, "path", None) == "/mcp")
+        scope = dict(
+            type="http",
+            method="POST",
+            path="/mcp",
+            scheme="http",
+            client=("127.0.0.1", 4444),
+            query_string=b"",
+            headers=[
+                (b"authorization", bearer),
+                (b"content-type", b"application/json"),
+                (b"accept", b"application/json, text/event-stream"),
+            ],
+        )
+        messages = []
+        payload = json.dumps(
+            dict(
+                jsonrpc="2.0",
+                id=1,
+                method="tools/call",
+                params={"name": "collections.list", "arguments": {}},
+            )
+        ).encode()
+        chunks = iter([payload[:1], payload[1:]])
+
+        async def receive():
+            chunk = next(chunks, None)
+            if chunk is None:
+                return {"type": "http.disconnect"}
+            if len(chunk) > 1:
+                await asyncio.to_thread(post, f"{path}/{cred['credential_id']}/revoke", {})
+            return {"type": "http.request", "body": chunk, "more_body": len(chunk) == 1}
+
+        async def send(msg):
+            messages.append(msg)
+
+        asyncio.run(endpoint(scope, receive, send))
+        assert messages[0]["status"] == 401
+        assert b"Private" not in b"".join(m.get("body", b"") for m in messages)

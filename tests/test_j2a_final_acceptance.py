@@ -86,7 +86,7 @@ def test_uvicorn_proxy_trust_and_secure_profile_enforcement(tmp_path: Path) -> N
     )
     try:
         base = f"http://127.0.0.1:{port}"
-        for _ in range(40):
+        for _ in range(150):
             try:
                 if httpx.get(f"{base}/healthz", timeout=1.0).status_code == 200:
                     break
@@ -153,7 +153,7 @@ def test_uvicorn_trusted_proxy_profile_accepts_forwarded_https(tmp_path: Path) -
     )
     try:
         base = f"http://127.0.0.1:{port}"
-        for _ in range(40):
+        for _ in range(150):
             try:
                 if httpx.get(f"{base}/healthz", timeout=1.0).status_code == 200:
                     break

@@ -196,6 +196,7 @@ def create_app(
     data_dir: Path | None = None,
     *,
     acquire_lock: bool = True,
+    enable_mcp: bool | None = None,
     migrations_dir: Path | None = None,
     host_policy: HostPolicy | None = None,
     cookie_config: SessionCookieConfig | None = None,
@@ -304,6 +305,7 @@ def create_app(
         if not policy.host_allowed(host):
             return JSONResponse(
                 status_code=400,
+                headers={"Cache-Control": "no-store"},
                 content=error_body(
                     ErrorCode.HOST_NOT_ALLOWED,
                     "Host header is not allowed.",
@@ -323,7 +325,7 @@ def create_app(
             )
         if (
             cookies.secure
-            and path.startswith("/api/v1/")
+            and (path.startswith("/api/v1/") or path.rstrip("/") == "/mcp")
             and path != "/api/v1/setup"
             and scheme != "https"
         ):
@@ -407,7 +409,7 @@ def create_app(
                 )
             request._receive = replay_receive(bounded)
         response: Response = await call_next(request)
-        if path.startswith("/api/v1/"):
+        if path.startswith("/api/v1/") or path.rstrip("/") == "/mcp":
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -1191,4 +1193,20 @@ def create_app(
             rationale=body.rationale,
         )
 
+    if enable_mcp is None:
+        enable_mcp = os.getenv("JOINERY_ENABLE_MCP", "").lower() == "true"
+    if enable_mcp:
+        from joinery.mcp import ToolEndpoint
+        from starlette.routing import Route
+
+        def authenticate_mcp(request: Request) -> Actor:
+            if "origin" in request.headers:
+                _require_same_origin(request)
+            if "cookie" in request.headers or "authorization" not in request.headers:
+                raise AppError(401, ErrorCode.UNAUTHENTICATED, "Bearer required.")
+            return _resolve_request_actor(request, mutation=False)
+
+        app.router.routes.append(
+            Route("/mcp", ToolEndpoint(app_registry, engine, authenticate_mcp, execute_command))
+        )
     return app

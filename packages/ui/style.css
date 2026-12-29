@@ -1,0 +1,54 @@
+.joinery {
+  --ink: #183328;
+  --paper: #fafbf6;
+  --accent: #155a43;
+  max-width: 60rem;
+  margin: auto;
+  padding: clamp(1rem, 3vw, 3rem);
+  background: var(--paper);
+  color: var(--ink);
+  font:
+    1rem/1.5 system-ui,
+    sans-serif;
+  overflow-wrap: anywhere;
+}
+.joinery :is(label, pre) {
+  display: block;
+  margin-block: 0.75rem;
+  white-space: pre-wrap;
+}
+.joinery :is(input, button) {
+  font: inherit;
+  max-width: 100%;
+  box-sizing: border-box;
+  accent-color: var(--accent);
+}
+.joinery input:not([type="checkbox"]) {
+  display: block;
+  padding: 0.5rem;
+}
+.joinery button {
+  min-height: 44px;
+  padding: 0.5rem 1rem;
+  margin: 0.25rem;
+  border: none;
+  border-radius: 0.4rem;
+  background: var(--accent);
+  color: white;
+}
+.joinery :focus-visible {
+  outline: 3px solid #9c3c00;
+  outline-offset: 3px;
+}
+.joinery img {
+  max-width: 100%;
+  max-height: 75vh;
+}
+.joinery dialog::backdrop {
+  background: #061a15c0;
+}
+.joinery .source {
+  border: 1px solid currentColor;
+  border-radius: 1rem;
+  padding: 0.15rem 0.75rem;
+}

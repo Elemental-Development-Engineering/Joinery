@@ -1,0 +1,3 @@
+# @elemental-joinery/ui
+
+Run `npm ci --ignore-scripts && npm test` before packing. Import the package and its separate `@elemental-joinery/ui/style.css` from your local app build. Use Shell around the other components. IdentityForm hands off FormData and stores no password. TokenWizard supplies selected scope names to a consumer issuance callback. The application owns sponsor selection, expiry, review authorization, CSRF and network policy. Render the wizard only while authenticated and unmount it on logout. ReviewDiff accepts plain strings. JobStatus announces changes. ImageUpload returns the chosen File for a second server-side validation. Lightbox accepts an already authorized Blob. Provenance renders plain text.

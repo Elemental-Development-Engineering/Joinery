@@ -56,6 +56,7 @@ from . import auth as ref_auth
 from . import capabilities as ref_caps
 from . import command_store as ref_cmd_store
 from . import proposal_store as ref_proposals
+from . import search_store as ref_search
 
 _SRC_ROOT = Path(__file__).resolve().parent.parent
 APP_ROOT = _SRC_ROOT if (_SRC_ROOT / "migrations").is_dir() else _SRC_ROOT.parent
@@ -75,6 +76,7 @@ ROLE_SCOPES: dict[str, frozenset[str]] = {
             "agents:manage",
             "audit:read",
             "proposals:review",
+            "search:maintain",
         }
     ),
     "viewer": frozenset({"items:read"}),
@@ -230,6 +232,7 @@ def create_app(
     global_limiter = SlidingWindowLimiter(global_auth_limit, 60.0, clock=mono_clock)
     proposals_store = ref_proposals.SqliteProposalStore()
     review_policy = ref_proposals.ReferenceReviewPolicy()
+    search_indexer = ref_search.SqliteFtsSearchIndexer()
     proposal_service = ProposalService(
         engine,
         store=proposals_store,
@@ -237,6 +240,7 @@ def create_app(
         audit_store=ref_cmd_store.SqliteAuditStore(),
         idempotency_store=ref_cmd_store.SqliteIdempotencyStore(),
         review_policy=review_policy,
+        search_indexer=search_indexer,
         allow_human_self_review=False,
         clock=clock,
     )
@@ -246,6 +250,7 @@ def create_app(
         audit_store=ref_cmd_store.SqliteAuditStore(),
         idempotency_store=ref_cmd_store.SqliteIdempotencyStore(),
         review_policy=review_policy,  # type: ignore[arg-type]
+        search_indexer=search_indexer,
         proposal_filer=ref_proposals.PipelineProposalFiler(proposals_store),
         clock=clock,
     )
@@ -894,6 +899,7 @@ def create_app(
             (
                 "audit:read",
                 "proposals:review",
+                "search:maintain",
             ),
         )
         if actor.resource_grants is not None:
@@ -906,6 +912,46 @@ def create_app(
         return app_registry.export_catalog(
             include_human_only=(actor.kind == ActorKind.USER),
             actor_scopes=actor.scopes,
+        )
+
+    @app.get("/api/v1/search")
+    def search(
+        q: str = "",
+        entity_type: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        actor: Actor = Depends(require_read_actor),
+    ) -> dict[str, Any]:
+        spec = app_registry.get("search.query")
+        try:
+            validated = spec.input_model.model_validate(
+                {"q": q, "entity_type": entity_type, "limit": limit, "offset": offset}
+            )
+        except Exception as exc:
+            raise AppError(422, ErrorCode.VALIDATION_FAILED, "Invalid search parameters.") from exc
+        assert spec.query_handler is not None
+        res: dict[str, Any] = spec.query_handler(engine, actor, **validated.model_dump())
+        return res
+
+    def require_search_maintain(request: Request) -> Actor:
+        actor = _resolve_request_actor(request, mutation=True)
+        require_human_actor(actor)
+        require_scopes(actor, ("search:maintain",))
+        if actor.resource_grants is not None:
+            raise AppError(403, ErrorCode.FORBIDDEN, "Search rebuild requires unrestricted access.")
+        return actor
+
+    @app.post("/api/v1/search/rebuild")
+    def rebuild_search(
+        request: Request,
+        actor: Actor = Depends(require_search_maintain),
+    ) -> dict[str, int]:
+        return ref_search.rebuild_search_index(
+            engine,
+            actor=actor,
+            audit_store=ref_cmd_store.SqliteAuditStore(),
+            request_id=_safe_request_id(request),
+            now=clock(),
         )
 
     @app.get("/api/v1/audit")
@@ -1104,7 +1150,13 @@ def create_app(
         actor: Actor = Depends(require_mutation_actor),
     ) -> dict[str, Any]:
         require_human_actor(actor)
-        require_scopes(actor, ("proposals:review",))
+        require_scopes(
+            actor,
+            (
+                "proposals:review",
+                "search:maintain",
+            ),
+        )
         handler = app_registry.get("proposals.approve").lifecycle_handler
         assert handler is not None
         res: dict[str, Any] = handler(
@@ -1125,7 +1177,13 @@ def create_app(
         actor: Actor = Depends(require_mutation_actor),
     ) -> dict[str, Any]:
         require_human_actor(actor)
-        require_scopes(actor, ("proposals:review",))
+        require_scopes(
+            actor,
+            (
+                "proposals:review",
+                "search:maintain",
+            ),
+        )
         return proposal_service.reject(
             proposal_id,
             reviewer_revalidator=_tx_revalidator(request, mutation=True),

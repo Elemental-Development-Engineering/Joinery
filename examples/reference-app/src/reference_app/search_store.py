@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from joinery.auth import require_human_actor, require_scopes
@@ -115,20 +116,19 @@ def verify_search_consistency(engine: Engine) -> dict[str, Any]:
 def rebuild_search_index(
     engine: Engine,
     *,
-    actor: Actor | None = None,
+    revalidate: Callable[[Connection, float], Actor],
     audit_store: AuditStore | None = None,
     request_id: str = "maintenance-rebuild",
-    now: float = 0.0,
+    clock: Callable[[], float],
 ) -> dict[str, int]:
     """Deterministically rebuild search_index from canonical collections and items."""
     with engine.connect().execution_options(**WRITE_OPTIONS) as conn, conn.begin():
-        if actor is not None:
-            require_human_actor(actor)
-            require_scopes(actor, ("search:maintain",))
-            if actor.resource_grants is not None:
-                raise AppError(
-                    403, ErrorCode.FORBIDDEN, "Search rebuild requires unrestricted access."
-                )
+        now = clock()
+        actor = revalidate(conn, now)
+        require_human_actor(actor)
+        require_scopes(actor, ("search:maintain",))
+        if actor.resource_grants is not None:
+            raise AppError(403, ErrorCode.FORBIDDEN, "Search rebuild requires unrestricted access.")
         conn.execute(text("DELETE FROM search_index"))
         c_res = conn.execute(
             text(
@@ -145,7 +145,7 @@ def rebuild_search_index(
         col_count = int(c_res.rowcount or 0)
         item_count = int(i_res.rowcount or 0)
         total = col_count + item_count
-        if actor is not None and audit_store is not None:
+        if audit_store is not None:
             audit_store.append(
                 conn,
                 build_audit_event(
@@ -223,6 +223,7 @@ def search_documents(
         "  FROM search_index "
         "  INNER JOIN collections c "
         "    ON search_index.entity_type = 'collection' AND search_index.entity_id = c.id "
+        " AND search_index.title=c.title AND search_index.body='' "
         f"  WHERE search_index MATCH :match_expr {acl_col} "
         "  UNION ALL "
         "  SELECT 'item' AS entity_type, i.id AS entity_id, i.collection_id AS resource_id, "
@@ -230,6 +231,7 @@ def search_documents(
         "  FROM search_index "
         "  INNER JOIN items i "
         "    ON search_index.entity_type = 'item' AND search_index.entity_id = i.id "
+        " AND search_index.title=i.name AND search_index.body=i.note "
         f"  WHERE search_index MATCH :match_expr {acl_item}"
         f") {type_filter} ORDER BY {order_sql} LIMIT :lim OFFSET :off"
     )

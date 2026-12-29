@@ -153,3 +153,31 @@ def test_populated_0005_to_0006_migration_backfill(tmp_path: Path) -> None:
         assert report["canonical_count"] == 2
     finally:
         engine.dispose()
+
+
+def test_stale_text_and_rebuild_revalidation(tmp_path: Path) -> None:
+    from sqlalchemy import event
+
+    app = create_app(tmp_path, cookie_config=DEV_COOKIE)
+    with TestClient(app) as owner:
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": _claim(owner, tmp_path)}
+        cid = owner.post("/api/v1/collections", headers=headers, json={"title": "Before"}).json()[
+            "id"
+        ]
+        owner.post(
+            "/api/v1/items",
+            headers=headers,
+            json={"collection_id": cid, "name": "One", "note": "Before"},
+        ).raise_for_status()
+        with app.state.engine.begin() as conn:
+            conn.execute(text("UPDATE collections SET title='After'"))
+            conn.execute(text("UPDATE items SET note='After'"))
+        assert owner.get("/api/v1/search?q=Before").json()["items"] == []
+
+        @event.listens_for(app.state.engine, "begin")
+        def simulate_disable(conn):
+            if conn.get_execution_options().get("joinery_begin") == "IMMEDIATE":
+                conn.exec_driver_sql("UPDATE users SET disabled=1")
+
+        assert owner.post("/api/v1/search/rebuild", headers=headers).status_code == 401
+        assert ref_search.verify_search_consistency(app.state.engine)["stale"] == 2

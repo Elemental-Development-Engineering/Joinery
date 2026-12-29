@@ -39,7 +39,7 @@ from joinery.auth import (
     validation_error_body,
     verify_password,
 )
-from joinery.commands import MutationOptions, Pipeline
+from joinery.commands import MutationOptions, MutationOutcome, Pipeline
 from joinery.contracts.actor import Actor, ActorKind
 from joinery.db.engine import create_db_engine
 from joinery.db.maintenance import assert_no_pending_maintenance, read_maintenance_record
@@ -233,10 +233,11 @@ def create_app(
     proposals_store = ref_proposals.SqliteProposalStore()
     review_policy = ref_proposals.ReferenceReviewPolicy()
     search_indexer = ref_search.SqliteFtsSearchIndexer()
+    app_registry = ref_caps.build_application_registry()
     proposal_service = ProposalService(
         engine,
         store=proposals_store,
-        registry=ref_proposals.build_registry(),
+        registry=ref_proposals.build_registry(app_registry),
         audit_store=ref_cmd_store.SqliteAuditStore(),
         idempotency_store=ref_cmd_store.SqliteIdempotencyStore(),
         review_policy=review_policy,
@@ -244,7 +245,6 @@ def create_app(
         allow_human_self_review=False,
         clock=clock,
     )
-    app_registry = ref_caps.build_application_registry()
     pipeline = Pipeline(
         engine,
         audit_store=ref_cmd_store.SqliteAuditStore(),
@@ -872,6 +872,20 @@ def create_app(
 
         return _reval
 
+    def execute_command(
+        request: Request, operation: str, data: dict[str, Any], dry_run: bool, key: str | None
+    ) -> MutationOutcome:
+        return pipeline.run(
+            app_registry.build_command(operation, data),
+            actor_revalidator=_tx_revalidator(request, mutation=True),
+            request_id=_safe_request_id(request),
+            options=MutationOptions(
+                idempotency_key=key,
+                expected_revision=data.get("expected_revision"),
+                dry_run=dry_run,
+            ),
+        )
+
     def _mut_response(outcome: Any, status_code: int) -> JSONResponse:
         hdrs = {}
         if outcome.replayed:
@@ -948,10 +962,10 @@ def create_app(
     ) -> dict[str, int]:
         return ref_search.rebuild_search_index(
             engine,
-            actor=actor,
+            revalidate=_tx_revalidator(request, mutation=True),
             audit_store=ref_cmd_store.SqliteAuditStore(),
             request_id=_safe_request_id(request),
-            now=clock(),
+            clock=clock,
         )
 
     @app.get("/api/v1/audit")
@@ -980,14 +994,12 @@ def create_app(
         actor: Actor = Depends(require_write_actor),
     ) -> JSONResponse:
         del actor
-        outcome = pipeline.run(
-            app_registry.build_command("collections.create", {"title": body.title}),
-            actor_revalidator=_tx_revalidator(request, mutation=True),
-            request_id=_safe_request_id(request),
-            options=MutationOptions(
-                idempotency_key=_extract_idempotency_key(request),
-                dry_run=dry_run,
-            ),
+        outcome = execute_command(
+            request,
+            "collections.create",
+            {**body.model_dump()},
+            dry_run,
+            _extract_idempotency_key(request),
         )
         return _mut_response(outcome, 201)
 
@@ -1000,22 +1012,12 @@ def create_app(
         actor: Actor = Depends(require_write_actor),
     ) -> JSONResponse:
         del actor
-        outcome = pipeline.run(
-            app_registry.build_command(
-                "collections.update",
-                {
-                    "collection_id": collection_id,
-                    "title": body.title,
-                    "expected_revision": body.expected_revision,
-                },
-            ),
-            actor_revalidator=_tx_revalidator(request, mutation=True),
-            request_id=_safe_request_id(request),
-            options=MutationOptions(
-                idempotency_key=_extract_idempotency_key(request),
-                expected_revision=body.expected_revision,
-                dry_run=dry_run,
-            ),
+        outcome = execute_command(
+            request,
+            "collections.update",
+            {"collection_id": collection_id, **body.model_dump()},
+            dry_run,
+            _extract_idempotency_key(request),
         )
         return _mut_response(outcome, 200)
 
@@ -1034,17 +1036,12 @@ def create_app(
         actor: Actor = Depends(require_write_actor),
     ) -> JSONResponse:
         require_resource_access(actor, body.collection_id)
-        outcome = pipeline.run(
-            app_registry.build_command(
-                "items.create",
-                {"collection_id": body.collection_id, "name": body.name, "note": body.note},
-            ),
-            actor_revalidator=_tx_revalidator(request, mutation=True),
-            request_id=_safe_request_id(request),
-            options=MutationOptions(
-                idempotency_key=_extract_idempotency_key(request),
-                dry_run=dry_run,
-            ),
+        outcome = execute_command(
+            request,
+            "items.create",
+            {**body.model_dump()},
+            dry_run,
+            _extract_idempotency_key(request),
         )
         return _mut_response(outcome, 201)
 
@@ -1057,24 +1054,12 @@ def create_app(
         actor: Actor = Depends(require_write_actor),
     ) -> JSONResponse:
         require_resource_access(actor, body.collection_id)
-        outcome = pipeline.run(
-            app_registry.build_command(
-                "items.update",
-                {
-                    "item_id": item_id,
-                    "collection_id": body.collection_id,
-                    "name": body.name,
-                    "note": body.note,
-                    "expected_revision": body.expected_revision,
-                },
-            ),
-            actor_revalidator=_tx_revalidator(request, mutation=True),
-            request_id=_safe_request_id(request),
-            options=MutationOptions(
-                idempotency_key=_extract_idempotency_key(request),
-                expected_revision=body.expected_revision,
-                dry_run=dry_run,
-            ),
+        outcome = execute_command(
+            request,
+            "items.update",
+            {"item_id": item_id, **body.model_dump()},
+            dry_run,
+            _extract_idempotency_key(request),
         )
         return _mut_response(outcome, 200)
 

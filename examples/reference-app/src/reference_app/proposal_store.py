@@ -9,6 +9,7 @@ from typing import Any
 from joinery.auth import resolve_agent_actor, resolve_human_actor
 from joinery.commands import Command, CommandContext, CommandResult
 from joinery.contracts.actor import Actor, ActorKind
+from joinery.contracts.registry import ApplicationRegistry
 from joinery.errors import AppError, ErrorCode
 from joinery.proposals import (
     OperationRegistry,
@@ -18,31 +19,9 @@ from joinery.proposals import (
     ReviewDecision,
     serialize_operations,
 )
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import Connection, Engine, text
 
-from . import commands
-
-
-class CollectionUpdatePayload(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    collection_id: str | None = Field(default=None, min_length=1, max_length=64)
-    title: str = Field(min_length=1, max_length=200)
-
-
-class ItemCreatePayload(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    collection_id: str | None = Field(default=None, min_length=1, max_length=64)
-    name: str = Field(min_length=1, max_length=200)
-    note: str = Field(default="", max_length=2000)
-
-
-class ItemUpdatePayload(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    item_id: str = Field(min_length=1, max_length=64)
-    collection_id: str | None = Field(default=None, min_length=1, max_length=64)
-    name: str = Field(min_length=1, max_length=200)
-    note: str = Field(default="", max_length=2000)
+from .capabilities import build_application_registry
 
 
 class ReferenceReviewPolicy:
@@ -324,44 +303,20 @@ def list_authorized_proposals(
     return out
 
 
-def build_registry() -> OperationRegistry:
+def build_registry(application: ApplicationRegistry | None = None) -> OperationRegistry:
+    application = application or build_application_registry()
     reg = OperationRegistry()
 
-    def _build_col_update(op: ProposalOperation) -> Command:
-        try:
-            data = CollectionUpdatePayload.model_validate(op.payload)
-        except ValidationError as exc:
-            raise AppError(
-                422, ErrorCode.VALIDATION_FAILED, "Invalid collections.update payload."
-            ) from exc
-        cid = _resolve_resource(op.resource_id, data.collection_id)
-        return commands.UpdateCollectionCmd(collection_id=cid, title=data.title)
+    def build(op: ProposalOperation) -> Command:
+        payload = dict(op.payload)
+        if "expected_revision" in payload:
+            raise AppError(422, ErrorCode.VALIDATION_FAILED, "Revision belongs on the operation.")
+        payload["collection_id"] = _resolve_resource(op.resource_id, payload.get("collection_id"))
+        command: Command = application.build_command(op.op_id, payload, version=op.version)
+        return command
 
-    def _build_item_create(op: ProposalOperation) -> Command:
-        try:
-            data = ItemCreatePayload.model_validate(op.payload)
-        except ValidationError as exc:
-            raise AppError(
-                422, ErrorCode.VALIDATION_FAILED, "Invalid items.create payload."
-            ) from exc
-        cid = _resolve_resource(op.resource_id, data.collection_id)
-        return commands.CreateItemCmd(collection_id=cid, name=data.name, note=data.note)
-
-    def _build_item_update(op: ProposalOperation) -> Command:
-        try:
-            data = ItemUpdatePayload.model_validate(op.payload)
-        except ValidationError as exc:
-            raise AppError(
-                422, ErrorCode.VALIDATION_FAILED, "Invalid items.update payload."
-            ) from exc
-        cid = _resolve_resource(op.resource_id, data.collection_id)
-        return commands.UpdateItemCmd(
-            item_id=data.item_id, collection_id=cid, name=data.name, note=data.note
-        )
-
-    reg.register("collections.update", 1, _build_col_update)
-    reg.register("items.create", 1, _build_item_create)
-    reg.register("items.update", 1, _build_item_update)
+    for operation in ("collections.update", "items.create", "items.update"):
+        reg.register(operation, 1, build)
     return reg
 
 

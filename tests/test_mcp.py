@@ -1,0 +1,119 @@
+import asyncio
+import socket
+from threading import Thread
+from time import sleep
+
+import pytest
+import uvicorn
+from fastapi.testclient import TestClient
+from joinery.cli import request_tool
+from test_j3b_final_acceptance import DEV_COOKIE, ORIGIN, _claim, create_app
+
+
+def test_disabled(tmp_path):
+    with TestClient(create_app(tmp_path, cookie_config=DEV_COOKIE)) as client:
+        assert client.post("/mcp").status_code == 404
+
+
+def test_mcp(tmp_path):
+    app = create_app(tmp_path, cookie_config=DEV_COOKIE, enable_mcp=True)
+    with TestClient(app) as owner, socket.socket() as sock:
+        headers = {"Origin": ORIGIN, "X-CSRF-Token": _claim(owner, tmp_path)}
+
+        def post(path, data):
+            r = owner.post("/api/v1/" + path, headers=headers, json=data)
+            r.raise_for_status()
+            return r.json()
+
+        cid = post("collections", {"title": "Allowed"})["id"]
+        other = post("collections", {"title": "Hidden"})["id"]
+        aid = post(
+            "agents",
+            {"name": "Test", "scopes": ["items:read", "items:write"], "resource_grants": [cid]},
+        )["id"]
+        path = f"agents/{aid}/credentials"
+        cred = post(path, {})
+        token = cred["token"]
+        auth = {"Authorization": f"Bearer {token}"}
+        ac = TestClient(app)
+        for client, h, status in [
+            (owner, {}, 401),
+            (owner, auth, 401),
+            (ac, {}, 401),
+            (ac, {"Host": "evil.invalid"}, 400),
+            (ac, {**auth, "Origin": "https://evil.invalid"}, 403),
+        ]:
+            r = client.post("/mcp", headers=h)
+            assert r.status_code == status and r.headers["Cache-Control"] == "no-store"
+        sock.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{sock.getsockname()[1]}/mcp"
+        server = uvicorn.Server(
+            uvicorn.Config(app, lifespan="off", proxy_headers=False, access_log=False)
+        )
+        thread = Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        try:
+            for _ in range(200):
+                if server.started:
+                    break
+                sleep(0.05)
+            assert server.started
+
+            def call(tool=None, **args):
+                return asyncio.run(request_tool(url, token, tool, args))
+
+            readonly = post(path, {"scopes": ["items:read"]})["token"]
+            catalog = asyncio.run(request_tool(url, readonly))
+            assert {t["name"] for t in catalog["tools"]} == {
+                "items.list",
+                "collections.list",
+                "search.query",
+            }
+            assert asyncio.run(
+                request_tool(url, readonly, "items.create", {"name": "No", "collection_id": cid})
+            )["isError"]
+            assert "secret-field" not in str(call("search.query", **{"secret-field": True}))
+            assert call("items.create", collection_id=cid, name="Transient", dry_run=True)[
+                "structuredContent"
+            ]["dry_run"]
+            assert not call("items.list")["structuredContent"]["items"]
+            names = {t["name"] for t in call()["tools"]}
+            assert names == {
+                "collections.list",
+                "items.list",
+                "items.create",
+                "items.update",
+                "collections.update",
+                "search.query",
+            }
+            assert call("proposals.approve")["isError"]
+            assert call("items.create", collection_id=other, name="blocked")["isError"]
+            assert call("search.query", q="Hidden")["structuredContent"]["items"] == []
+            assert (
+                call("items.create", collection_id=cid, name="Visible")["structuredContent"][
+                    "result"
+                ]["name"]
+                == "Visible"
+            )
+            assert call("search.query", q="Visible")["structuredContent"]["items"]
+            change = call(
+                "collections.update", collection_id=cid, title="Accepted", expected_revision=1
+            )["structuredContent"]
+            assert change["review_required"]
+            post(f"proposals/{change['result']['proposal_id']}/approve", {})
+            assert call("search.query", q="Accepted")["structuredContent"]["items"]
+            post(f"{path}/{cred['credential_id']}/revoke", {})
+            assert ac.post("/mcp", headers=auth).status_code == 401
+            with pytest.raises(Exception):
+                call()
+        finally:
+            server.should_exit = True
+            thread.join(5)
+
+
+def test_openapi(tmp_path):
+    import json
+    from pathlib import Path
+
+    snapshot = Path(__file__).parents[1] / "docs/api/reference.json"
+    assert create_app(tmp_path).openapi() == json.loads(snapshot.read_text())

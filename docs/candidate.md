@@ -31,7 +31,7 @@ Hosted CI on the actual PR, real Hermes/rootless hardware, arm64, assistive-tech
 
 ## RC2 follow-up
 
-The original RC1 SHA remains the base of the follow-up branches. The UI package is unchanged at 0.1.0-rc.1. Re-run the packaged browser drill with Python Playwright, Chromium at /usr/bin/chromium, curl, Docker, a free loopback port 18200 and a locally built image. The installer is Linux-specific and uses a random volume ownership label.
+The original RC1 and RC2 archives remain separate historical receipts. Before independent review fixes, the regrouped commit 48f1f7b9a70d7e779dfba43a79c1daa102f58010 reproduced the tree of RC2 commit 13f62e1206d0ac628d9c196c56078bcfafda94ac. Use the current draft head for new acceptance runs. The UI package is unchanged at 0.1.0-rc.1. Re-run the packaged browser drill with Python Playwright, Chromium at /usr/bin/chromium, curl, Docker, a free loopback port 18200 and a locally built image. The installer is Linux-specific and uses a random volume ownership label.
 
 ```sh
 python scripts/browser_acceptance.py "$(docker image inspect --format '{{.Id}}' joinery-ref:smoke)"
@@ -40,3 +40,12 @@ python scripts/browser_acceptance.py "$(docker image inspect --format '{{.Id}}' 
 Use the image of the checkout under test. The drill installs onto a new disposable volume, rejects a second install, checks setup permissions and disabled MCP, recreates the instance with opt-in, claims the owner through the UI and submits proposals through the installed agent CLI. A human approves one and rejects a second after credential rotation invalidates it. It tests revocation and the offline doctor, then removes its synthetic container and volume. Keep the browser host isolated. No real credentials are needed.
 
 TLS tests require OpenSSL to make ephemeral certificates. Only the DNS answers and numeric destination routing are substituted. The socket connects exclusively to loopback with real certificate and hostname verification. No external sites are used. The queue worker processes one private integrity check per invocation. Polling and production worker supervision remain application responsibilities.
+
+## Review follow-ups before wider adoption
+
+These items track the independent reviews of the four milestone drafts. Recheck the list at the exact candidate revision. The release threat-model review remains pending. Include the scope of deployment, residual risks, mitigations and test references in that review.
+
+- **J3**. Replace raw SDK validation responses with bounded protocol errors. Check malformed envelopes for reflected private input. Require a non-null revision in discovery for operations that need it and exercise omitted and null values. Reject oversized CLI input before parsing a truncated prefix.
+- **J4**. Enforce an overall fetch deadline including DNS and all redirects. Reject unsupported image previews before filesystem writes and verify dry runs leave no files. Describe raw uploads and WebP downloads in OpenAPI and regenerate the typed client.
+- **J5**. Rebuild FTS segments during snapshot sanitization and check for deleted terms in the archive bytes. Restore clears replay receipts, so reconcile previous commands before retrying a create. Exercise that case after login and evaluate retaining unexpired non-sensitive receipts. Check license declarations against an inventory and verify notices. Exercise the packaged React wizard and lightbox in a browser, including focus, credential dismissal and URL cleanup.
+- **J6**. Retain and compare wheel digests across wheel-check, image installation and packaging. Validate the extracted UI package in a fresh consumer and record its digest. Run the hardware and client gates listed above separately.

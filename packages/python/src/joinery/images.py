@@ -31,7 +31,7 @@ def _check_webp(header: bytes) -> None:
         height = int.from_bytes(header[28:30], "little") & 0x3FFF
     else:
         raise ValueError("Invalid WebP header")
-    if max(width,height) > MAX_EDGE or not 0 < width * height <= MAX_PIXELS:
+    if max(width, height) > MAX_EDGE or not 0 < width * height <= MAX_PIXELS:
         raise ValueError("Unsupported dimensions")
 
 
@@ -51,7 +51,11 @@ def normalize(chunks: Iterable[bytes], *, allow_heic: bool = False) -> dict[str,
             formats.append("HEIF")
         try:
             with Image.open(data, formats=formats) as src:
-                if max(src.size)>MAX_EDGE or src.width * src.height > MAX_PIXELS or getattr(src, "is_animated", False):
+                if (
+                    max(src.size) > MAX_EDGE
+                    or src.width * src.height > MAX_PIXELS
+                    or getattr(src, "is_animated", False)
+                ):
                     raise ValueError("Unsupported dimensions or animation")
                 master = ImageOps.exif_transpose(src).convert("RGBA")
                 master.info.clear()

@@ -6,7 +6,7 @@
 
 ## Status
 
-**Pre-alpha / J0 discovery complete.** No stable library release yet. See [`docs/roadmap.md`](docs/roadmap.md) and [`docs/baseline/slipcase-inventory.md`](docs/baseline/slipcase-inventory.md).
+**Private [0.1.0rc2 candidate](docs/candidate.md) under review.** No stable library release yet. See [`docs/roadmap.md`](docs/roadmap.md) and [`docs/baseline/slipcase-inventory.md`](docs/baseline/slipcase-inventory.md).
 
 ## Naming and packaging (owner-approved)
 

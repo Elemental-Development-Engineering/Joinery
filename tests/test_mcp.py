@@ -45,6 +45,8 @@ def test_mcp(tmp_path):
         ]:
             r = client.post("/mcp", headers=h)
             assert r.status_code == status and r.headers["Cache-Control"] == "no-store"
+        assert ac.post("/mcp", headers=auth, content=b"x" * 16385).status_code == 413
+        assert ac.post("/mcp?access_token=fake", headers=auth).status_code == 401
         sock.bind(("127.0.0.1", 0))
         url = f"http://127.0.0.1:{sock.getsockname()[1]}/mcp"
         server = uvicorn.Server(

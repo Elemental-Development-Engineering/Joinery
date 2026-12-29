@@ -23,13 +23,13 @@ def save_link(url: str) -> str:
         raise ValueError("Invalid URL")
     parts = urlsplit(url)
     if (
-        parts.scheme != "https"
+        parts.scheme not in ("https", "http")
         or not parts.hostname
-        or parts.port not in (None, 443)
+        or parts.port not in (None, 443 if parts.scheme == "https" else 80)
         or parts.username is not None
         or "%" in parts.netloc
     ):
-        raise ValueError("Only public HTTPS links on port 443")
+        raise ValueError("Expected an HTTP(S) link")
     return url
 
 
@@ -79,6 +79,19 @@ def _fetch(actor: Actor, url: str, enabled: bool, limit: int) -> bytes:
     for _ in range(4):
         target = urlsplit(save_link(url))
         assert target.hostname
+        if target.scheme != "https":
+            raise ValueError("HTTPS required")
+        try:
+            socket.inet_aton(target.hostname)
+        except OSError:
+            if (
+                ":" in target.hostname
+                or "." not in target.hostname
+                or target.hostname.endswith(".local")
+            ):
+                raise ValueError("Expected a public DNS hostname") from None
+        else:
+            raise ValueError("Literal addresses disabled")
         conn = _Pinned(target.hostname, 443, timeout=5)
         try:
             path = target.path or "/"

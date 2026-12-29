@@ -9,6 +9,7 @@ def test_explicit_fetch(monkeypatch):
     url = "https://example.invalid/one"
     monkeypatch.setattr(ingest.socket, "getaddrinfo", lambda *a, **kw: pytest.fail())
     assert ingest.save_link(url) == url
+    assert ingest.save_link("http://example.invalid") == "http://example.invalid"
     with pytest.raises(PermissionError):
         ingest.fetch_link_metadata(actor, url)
     with pytest.raises(AppError):

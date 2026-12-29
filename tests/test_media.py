@@ -59,3 +59,29 @@ def test_media(tmp_path):
                 os.utime(p, (0, 0))
             assert len(store.collect(c)) == 3
             assert len(store.collect(c, dry_run=False)) == 3
+
+
+@pytest.mark.parametrize("chunk", [b"VP8 ", b"VP8L", b"VP8X"])
+def test_webp_size_checked_before_decoder(monkeypatch, chunk):
+    from PIL import _webp
+
+    def unexpected(*args):
+        pytest.fail("WebP decoder ran before dimension check")
+
+    monkeypatch.setattr(_webp, "WebPAnimDecoder", unexpected)
+    if chunk == b"VP8 ":
+        frame = bytes(3) + b"\x9d\x01\x2a" + (8000).to_bytes(2, "little") * 2
+    elif chunk == b"VP8L":
+        frame = b"\x2f" + (7999 | (7999 << 14)).to_bytes(4, "little")
+    else:
+        frame = bytes(4) + (7999).to_bytes(3, "little") * 2
+    data = b"WEBP" + chunk + len(frame).to_bytes(4, "little") + frame
+    with pytest.raises(ValueError, match="Unsupported dimensions"):
+        normalize([b"RIFF" + len(data).to_bytes(4, "little") + data])
+
+
+@pytest.mark.parametrize("options", [{}, {"lossless": True}, {"exif": b"Exif\x00\x00"}])
+def test_webp_in_bounds(options):
+    file = io.BytesIO()
+    Image.new("RGB", (16, 16), "red").save(file, "WEBP", **options)
+    assert normalize([file.getvalue()])["master"]

@@ -85,3 +85,54 @@ def test_webp_in_bounds(options):
     file = io.BytesIO()
     Image.new("RGB", (16, 16), "red").save(file, "WEBP", **options)
     assert normalize([file.getvalue()])["master"]
+
+
+def test_overlong_edge_rejected_before_decode(monkeypatch):
+    from PIL import ImageOps
+
+    out = io.BytesIO()
+    Image.new("RGB",(17000,1)).save(out,"PNG")
+    monkeypatch.setattr(ImageOps, "exif_transpose", lambda im: pytest.fail("Decoded overlong image"))
+    with pytest.raises(ValueError,match="Unsupported dimensions"):
+        normalize([out.getvalue()])
+
+
+def test_upload_admission_precedes_buffering(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event
+
+    from reference_app import app as module
+
+    app = create_app(tmp_path, cookie_config=DEV_COOKIE)
+    with TestClient(app) as owner, ThreadPoolExecutor(max_workers=2) as pool:
+        h = {"Origin": ORIGIN, "X-CSRF-Token": _claim(owner, tmp_path)}
+        cid = owner.post("/api/v1/collections",headers=h,json={"title":"Allowed"}).json()["id"]
+        path = f"/api/v1/collections/{cid}/images"
+        started = Barrier(3,timeout=20)
+        release = Event()
+        reads = []
+        read = module.read_bounded_body
+
+        async def counted(receive, limit):
+            if limit == module.MAX_UPLOAD:
+                reads.append(limit)
+            return await read(receive,limit)
+
+        def block(chunks):
+            started.wait()
+            assert release.wait(20)
+            raise ValueError("synthetic failure")
+
+        monkeypatch.setattr(module, "read_bounded_body", counted)
+        monkeypatch.setattr(module, "normalize", block)
+        pending = [pool.submit(owner.post,path,headers=h,content=b"pending") for _ in range(2)]
+        try:
+            started.wait()
+            assert owner.post(path,headers=h,content=b"excess").status_code == 429
+            assert len(reads)==2
+            assert owner.get("/healthz").status_code == 200
+        finally:
+            release.set()
+        assert [f.result().status_code for f in pending]==[422,422]
+        monkeypatch.setattr(module,"normalize",normalize)
+        assert owner.post(path,headers=h,content=b"invalid").status_code == 422

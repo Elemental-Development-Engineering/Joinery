@@ -8,8 +8,10 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from threading import BoundedSemaphore
 from typing import Any
 
+from anyio import fail_after
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -1198,6 +1200,7 @@ def create_app(
         )
 
     assets = Assets(resolved_dir)
+    upload_slots = BoundedSemaphore(2)
 
     @app.post("/api/v1/collections/{collection_id}/images", status_code=201)
     async def attach_image(
@@ -1205,21 +1208,29 @@ def create_app(
     ) -> JSONResponse:
         require_human_actor(actor)
         require_resource_access(actor, collection_id)
+        if not upload_slots.acquire(blocking=False):
+            raise rate_limited(1)
         try:
-            body = await read_bounded_body(request.receive, MAX_UPLOAD)
-            variants = await run_in_threadpool(normalize, [body])
-        except BodyTooLarge as exc:
-            raise AppError(413, ErrorCode.REQUEST_TOO_LARGE, "Image too large") from exc
-        except ValueError as exc:
-            raise AppError(422, ErrorCode.VALIDATION_FAILED, "Invalid image") from exc
-        outcome = await run_in_threadpool(
-            pipeline.run,
-            AttachImage(collection_id, variants, assets),
-            actor_revalidator=_tx_revalidator(request, mutation=True),
-            request_id=_safe_request_id(request),
-            options=MutationOptions(idempotency_key=_extract_idempotency_key(request)),
-        )
-        return _mut_response(outcome, 201)
+            try:
+                with fail_after(30):
+                    body = await read_bounded_body(request.receive, MAX_UPLOAD)
+                variants = await run_in_threadpool(normalize, [body])
+            except TimeoutError as exc:
+                raise AppError(408, ErrorCode.VALIDATION_FAILED, "Upload timed out") from exc
+            except BodyTooLarge as exc:
+                raise AppError(413, ErrorCode.REQUEST_TOO_LARGE, "Image too large") from exc
+            except ValueError as exc:
+                raise AppError(422, ErrorCode.VALIDATION_FAILED, "Invalid image") from exc
+            outcome = await run_in_threadpool(
+                pipeline.run,
+                AttachImage(collection_id, variants, assets),
+                actor_revalidator=_tx_revalidator(request, mutation=True),
+                request_id=_safe_request_id(request),
+                options=MutationOptions(idempotency_key=_extract_idempotency_key(request)),
+            )
+            return _mut_response(outcome, 201)
+        finally:
+            upload_slots.release()
 
     @app.get("/api/v1/images/{ref}/{variant}")
     def image(ref: str, variant: str, actor: Actor = Depends(require_read_actor)) -> Response:

@@ -11,7 +11,9 @@ if docker volume inspect "$volume" >/dev/null 2>&1; then
   echo 'Existing data requires a separate upgrade or rollback drill' >&2
   exit 1
 fi
-docker volume create "$volume" >/dev/null
+claim=$(cat /proc/sys/kernel/random/uuid)
+docker volume create --label "joinery.claim=$claim" "$volume" >/dev/null
+test "$(docker volume inspect --format '{{index .Labels "joinery.claim"}}' "$volume")" = "$claim"
 docker run --pull=never -d --name "$volume" --cap-drop=ALL --security-opt=no-new-privileges \
   --mount "source=$volume,target=/data" -p 127.0.0.1:18200:8080 \
   -e JOINERY_ALLOW_INSECURE_HTTP=true "$image" >/dev/null

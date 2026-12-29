@@ -21,7 +21,7 @@
     <main>
       <h1>Joinery Reference App</h1>
       <p>Synthetic collection/item, sponsored-agent, and proposal review service. No external scripts or telemetry.</p>
-      <pre id="status">Loading status...</pre>
+      <pre role="status" id="status">Loading status...</pre>
 
       <section id="setup-panel" class="hidden">
         <h2>First-run owner setup</h2>
@@ -58,6 +58,7 @@
         <ul id="items"></ul>
 
         <h2>Proposal Inbox (human review)</h2>
+        <button id="refresh-inbox">Refresh inbox</button>
         <div id="proposals"></div>
 
         <h2>Sponsored Agents (owner only)</h2>
@@ -186,6 +187,7 @@
             li.appendChild(issueBtn);
             const togBtn = document.createElement("button"); togBtn.textContent = a.disabled ? "Enable" : "Disable";
             togBtn.addEventListener("click", async () => {
+              clearTokenBanner();
               await fetch("/api/v1/agents/" + encodeURIComponent(a.id) + (a.disabled ? "/enable" : "/disable"), {
                 method: "POST", headers: { "X-CSRF-Token": csrfToken },
               });
@@ -203,6 +205,7 @@
                 });
                 const rev = document.createElement("button"); rev.textContent = "Revoke " + cr.id.slice(0, 6);
                 rev.addEventListener("click", async () => {
+                  clearTokenBanner();
                   await fetch("/api/v1/agents/" + encodeURIComponent(a.id) + "/credentials/" + encodeURIComponent(cr.id) + "/revoke", {
                     method: "POST", headers: { "X-CSRF-Token": csrfToken },
                   });
@@ -227,6 +230,7 @@
         show("setup-panel", false); show("login-panel", false); show("app-panel", true); statusEl.textContent = "Authenticated.";
         await loadData();
       }
+      document.getElementById("refresh-inbox").addEventListener("click", loadProposals);
       document.getElementById("dismiss-token").addEventListener("click", clearTokenBanner);
       document.getElementById("setup-btn").addEventListener("click", async () => {
         const res = await fetch("/api/v1/setup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ setup_code: document.getElementById("setup-code").value, username: document.getElementById("setup-user").value, display_name: document.getElementById("setup-name").value, password: document.getElementById("setup-pass").value }) });

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from joinery.assets import Assets
 from joinery.commands import CommandContext, CommandResult
 from joinery.errors import AppError, ErrorCode
 from sqlalchemy import Engine, text
@@ -283,4 +285,46 @@ class UpdateItemCmd:
             payload=dict(row),
             audit_summary={"collection_id": self.collection_id, "fields": ["name", "note"]},
             allowed_audit_keys=frozenset({"collection_id", "fields"}),
+        )
+
+
+@dataclass(frozen=True)
+class AttachImage:
+    collection_id: str
+    variants: dict[str, bytes]
+    store: Assets
+    operation: str = "images.attach"
+    required_scopes: tuple[str, ...] = ("items:write",)
+    human_only: bool = True
+    requires_expected_revision: bool = False
+
+    def target_resource_id(self) -> str:
+        return self.collection_id
+
+    def authorize(self, ctx: CommandContext) -> None:
+        if not ctx.conn.scalar(
+            text("SELECT 1 FROM collections WHERE id=:id"), {"id": self.collection_id}
+        ):
+            raise AppError(404, ErrorCode.NOT_FOUND, "Unknown collection")
+
+    def fingerprint_payload(self) -> dict[str, Any]:
+        return {
+            "collection_id": self.collection_id,
+            "digest": hashlib.sha256(self.variants["master"]).hexdigest(),
+        }
+
+    def current_revision(self, ctx: CommandContext) -> None:
+        return None
+
+    def execute(self, ctx: CommandContext) -> CommandResult:
+        try:
+            ref = self.store.attach(ctx.conn, self.collection_id, self.variants, "upload")
+        except OverflowError as exc:
+            raise AppError(413, ErrorCode.REQUEST_TOO_LARGE, "Asset quota exceeded") from exc
+        return CommandResult(
+            entity_type="image",
+            entity_id=ref,
+            revision=1,
+            resource_id=self.collection_id,
+            payload={"id": ref, "variants": list(self.variants)},
         )

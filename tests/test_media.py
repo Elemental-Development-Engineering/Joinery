@@ -1,0 +1,61 @@
+import io
+import os
+
+import pytest
+from fastapi.testclient import TestClient
+from joinery.assets import Assets
+from joinery.db.engine import WRITE_OPTIONS
+from joinery.images import normalize
+from PIL import Image
+from sqlalchemy import text
+from test_j3b_final_acceptance import DEV_COOKIE, ORIGIN, _claim, create_app
+
+
+def test_media(tmp_path):
+    src = io.BytesIO()
+    meta = Image.Exif()
+    meta[270] = "private"
+    Image.new("RGB", (1500, 400), "blue").save(src, "JPEG", exif=meta)
+    raw = src.getvalue()
+    app = create_app(tmp_path, cookie_config=DEV_COOKIE)
+    with TestClient(app) as owner:
+        h = {"Origin": ORIGIN, "X-CSRF-Token": _claim(owner, tmp_path)}
+        refs = []
+        for title in ("first", "second"):
+            cid = owner.post("/api/v1/collections", headers=h, json={"title": title}).json()["id"]
+            path = f"/api/v1/collections/{cid}/images"
+            r = owner.post(path, headers=h, content=raw)
+            assert r.status_code == 201, r.text
+            refs.append(r.json()["id"])
+        assert refs[0] != refs[1]
+        assert owner.post(path, headers=h, content=b"invalid").status_code == 422
+        store = Assets(tmp_path)
+        assert len(list(store.directory.iterdir())) == 3
+        agent = owner.post(
+            "/api/v1/agents",
+            headers=h,
+            json={"name": "Agent", "scopes": ["items:read"], "resource_grants": [cid]},
+        ).json()["id"]
+        token = owner.post(f"/api/v1/agents/{agent}/credentials", headers=h, json={}).json()[
+            "token"
+        ]
+        ac = TestClient(app)
+        auth = {"Authorization": f"Bearer {token}"}
+        for ref in [refs[0], "unknown"]:
+            assert ac.get(f"/api/v1/images/{ref}/master", headers=auth).status_code == 404
+        for variant, width in [("master", 1500), ("small-v1", 320), ("large-v1", 1200)]:
+            r = ac.get(f"/api/v1/images/{refs[1]}/{variant}", headers=auth)
+            assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+            with Image.open(io.BytesIO(r.content)) as img:
+                assert img.width == width and not img.getexif()
+        e = app.state.engine.execution_options(**WRITE_OPTIONS)
+        with e.begin() as c:
+            with pytest.raises(OverflowError):
+                Assets(tmp_path, 1).attach(c, cid, normalize([raw]), "upload")
+            c.execute(text("DELETE FROM joinery_assets"))
+        with e.begin() as c:
+            assert not store.collect(c)
+            for p in store.directory.iterdir():
+                os.utime(p, (0, 0))
+            assert len(store.collect(c)) == 3
+            assert len(store.collect(c, dry_run=False)) == 3

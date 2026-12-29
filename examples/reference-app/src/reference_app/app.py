@@ -13,6 +13,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
+from joinery.assets import Assets
 from joinery.auth import (
     BodyTooLarge,
     HostPolicy,
@@ -46,10 +47,12 @@ from joinery.db.maintenance import assert_no_pending_maintenance, read_maintenan
 from joinery.db.migrations import SchemaState, schema_status, upgrade_database
 from joinery.db.readiness import ReadinessReport, check_database_ready, check_storage_writable
 from joinery.errors import AppError, ErrorCode, error_body, validation_failed
+from joinery.images import MAX_UPLOAD, normalize
 from joinery.lock import InstanceLock
 from joinery.proposals import ProposalOperation, ProposalService
 from joinery.storage import preflight_data_dir
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
 
 from . import agents as ref_agents
 from . import auth as ref_auth
@@ -57,6 +60,7 @@ from . import capabilities as ref_caps
 from . import command_store as ref_cmd_store
 from . import proposal_store as ref_proposals
 from . import search_store as ref_search
+from .commands import AttachImage
 
 _SRC_ROOT = Path(__file__).resolve().parent.parent
 APP_ROOT = _SRC_ROOT if (_SRC_ROOT / "migrations").is_dir() else _SRC_ROOT.parent
@@ -1191,6 +1195,41 @@ def create_app(
             actor_revalidator=_tx_revalidator(request, mutation=True),
             request_id=_safe_request_id(request),
             rationale=body.rationale,
+        )
+
+    assets = Assets(resolved_dir)
+
+    @app.post("/api/v1/collections/{collection_id}/images", status_code=201)
+    async def attach_image(
+        collection_id: str, request: Request, actor: Actor = Depends(require_write_actor)
+    ) -> JSONResponse:
+        require_human_actor(actor)
+        require_resource_access(actor, collection_id)
+        try:
+            body = await read_bounded_body(request.receive, MAX_UPLOAD)
+            variants = await run_in_threadpool(normalize, [body])
+        except BodyTooLarge as exc:
+            raise AppError(413, ErrorCode.REQUEST_TOO_LARGE, "Image too large") from exc
+        except ValueError as exc:
+            raise AppError(422, ErrorCode.VALIDATION_FAILED, "Invalid image") from exc
+        outcome = await run_in_threadpool(
+            pipeline.run,
+            AttachImage(collection_id, variants, assets),
+            actor_revalidator=_tx_revalidator(request, mutation=True),
+            request_id=_safe_request_id(request),
+            options=MutationOptions(idempotency_key=_extract_idempotency_key(request)),
+        )
+        return _mut_response(outcome, 201)
+
+    @app.get("/api/v1/images/{ref}/{variant}")
+    def image(ref: str, variant: str, actor: Actor = Depends(require_read_actor)) -> Response:
+        try:
+            with engine.connect() as conn:
+                content, _ = assets.resolve(conn, actor, ref, variant)
+        except FileNotFoundError as exc:
+            raise AppError(404, ErrorCode.NOT_FOUND, "Image unavailable") from exc
+        return Response(
+            content, media_type="image/webp", headers={"X-Content-Type-Options": "nosniff"}
         )
 
     if enable_mcp is None:

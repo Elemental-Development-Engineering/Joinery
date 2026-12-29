@@ -283,13 +283,17 @@ def test_owner_claim_concurrent_login_csrf_expiry_logout_fixation(tmp_path: Path
         assert new_cookie != old_cookie
 
         # Old cookie rejected (fixation prevention) without nested lifespan/lock.
+        client.cookies.clear()  # Replace the domain-scoped httpx2 cookie, avoid duplicate names.
         client.cookies.set("reference_app_session", old_cookie or "")
         assert client.get("/api/v1/auth/me").status_code == 401
+        client.cookies.clear()  # Replace the domain-scoped httpx2 cookie, avoid duplicate names.
         client.cookies.set("reference_app_session", new_cookie or "")
 
         # Malformed session cookie rejected cleanly.
+        client.cookies.clear()  # Replace the domain-scoped httpx2 cookie, avoid duplicate names.
         client.cookies.set("reference_app_session", "bad!!cookie")
         assert client.get("/api/v1/collections").status_code == 401
+        client.cookies.clear()  # Replace the domain-scoped httpx2 cookie, avoid duplicate names.
         client.cookies.set("reference_app_session", new_cookie or "")
 
         # Missing CSRF / untrusted Origin / untrusted Host denied.
@@ -330,6 +334,7 @@ def test_owner_claim_concurrent_login_csrf_expiry_logout_fixation(tmp_path: Path
             == 200
         )
         # Revoked session cannot be replayed after logout.
+        client.cookies.clear()  # Replace the domain-scoped httpx2 cookie, avoid duplicate names.
         client.cookies.set("reference_app_session", new_cookie or "")
         assert client.get("/api/v1/collections").status_code == 401
         purged = ref_auth.purge_expired_or_revoked_sessions(app.state.engine, now=wall[0])
@@ -367,6 +372,7 @@ def test_owner_claim_concurrent_login_csrf_expiry_logout_fixation(tmp_path: Path
             json={"username": "owner", "password": "correct-horse-battery"},
         )
         assert r_v.status_code == 200
+        client.cookies.clear()  # Replace the domain-scoped httpx2 cookie, avoid duplicate names.
         client.cookies.set("reference_app_session", r_v.cookies.get("reference_app_session", ""))
         v_csrf = r_v.json()["csrf_token"]
         assert client.get("/api/v1/collections").status_code == 200

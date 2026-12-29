@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 import mcp_types as types
+from anyio import fail_after
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
@@ -17,10 +18,13 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
 
+from joinery.auth.body_limit import BodyTooLarge, read_bounded_body, replay_receive
 from joinery.commands import MAX_KEY_LENGTH, MutationOutcome
 from joinery.contracts.actor import Actor, ActorKind
 from joinery.contracts.registry import ApplicationRegistry
 from joinery.errors import AppError
+
+MAX_REQUEST = 16384
 
 
 class Options(BaseModel):
@@ -45,6 +49,18 @@ class ToolEndpoint:
         self.execute = execute
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Never hold a grant while the client can still choose its operation.
+        if scope["method"] == "POST":
+            try:
+                with fail_after(10):
+                    body = await read_bounded_body(receive, MAX_REQUEST)
+            except BodyTooLarge:
+                await JSONResponse({}, 413)(scope, receive, send)
+                return
+            except TimeoutError:
+                await JSONResponse({}, 408)(scope, receive, send)
+                return
+            receive = replay_receive(body)
         request = Request(scope, receive)
         try:
             actor = await run_in_threadpool(self.authenticate, request)
@@ -121,7 +137,7 @@ class ToolEndpoint:
             server,
             json_response=True,
             stateless=True,
-            max_request_body_size=16384,
+            max_request_body_size=MAX_REQUEST,
             security_settings=TransportSecuritySettings(enable_dns_rebinding_protection=False),
         )
         async with manager.run():

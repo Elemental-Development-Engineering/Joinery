@@ -33,7 +33,18 @@ class Archive:
     revision: str
     clean: Callable[[sqlite3.Connection], None]
 
-    def _prepare(self, db: Path) -> set[str]:
+    def verify(self, db: Path, assets: Assets) -> None:
+        """Check schema, SQLite integrity, membership sizes and each referenced blob."""
+        assert_no_pending_maintenance(assets.root)
+        if verify_database_file(db) != (self.revision,):
+            raise ValueError("Unsupported schema")
+        with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as c:
+            c.execute("PRAGMA trusted_schema=OFF")
+            for digest, size in c.execute("SELECT DISTINCT digest,size FROM joinery_assets"):
+                if len(assets.read(digest)) != size:
+                    raise ValueError("Asset length mismatch")
+
+    def _prepare(self, db: Path) -> dict[str, int]:
         if verify_database_file(db) != (self.revision,):
             raise ValueError("Unsupported schema")
         with closing(sqlite3.connect(db)) as c:
@@ -44,7 +55,14 @@ class Archive:
             self.clean(c)
             c.commit()
             c.execute("VACUUM")
-            blobs = {r[0] for r in c.execute("SELECT DISTINCT digest FROM joinery_assets")}
+            blobs: dict[str, int] = {}
+            for digest, size in c.execute("SELECT DISTINCT digest,size FROM joinery_assets"):
+                if (
+                    not isinstance(size, int)
+                    or not 0 < size <= MAX_BLOB
+                    or blobs.setdefault(digest, size) != size
+                ):
+                    raise ValueError("Inconsistent media sizes")
         if verify_database_file(db) != (self.revision,):
             raise ValueError("Invalid snapshot")
         return blobs
@@ -70,7 +88,7 @@ class Archive:
             if db.stat().st_size > MAX_DB or len(blobs) > 20000:
                 raise ValueError("Snapshot too large")
             with sibling_temp(output) as (temp, handle):
-                with zipfile.ZipFile(handle, "w") as z:
+                with zipfile.ZipFile(handle, "w", strict_timestamps=False) as z:
                     total = db.stat().st_size
                     z.write(db, "database")
                     for digest in sorted(blobs):
@@ -78,7 +96,7 @@ class Archive:
                         total += path.stat().st_size
                         if (
                             total > MAX_TOTAL
-                            or path.stat().st_size > MAX_BLOB
+                            or path.stat().st_size != blobs[digest]
                             or _hash(path) != digest
                         ):
                             raise ValueError("Invalid or oversized media")
@@ -92,7 +110,7 @@ class Archive:
                                 revision=self.revision,
                                 created=int(time.time()),
                                 database=_hash(db),
-                                media={d: (stage / d).stat().st_size for d in sorted(blobs)},
+                                media=dict(sorted(blobs.items())),
                             )
                         ),
                     )
@@ -118,7 +136,8 @@ class Archive:
                 infos = z.infolist()
                 names = set(z.namelist())
                 if (
-                    len(names) != len(infos)
+                    not {"database", "manifest.json"} <= names
+                    or len(names) != len(infos)
                     or len(names) > 20002
                     or sum(i.file_size for i in infos) > MAX_TOTAL + 2**21
                     or any(
@@ -136,14 +155,17 @@ class Archive:
                     raise ValueError("Oversized archive")
                 m = json.loads(z.read("manifest.json"))
                 if (
-                    m["version"] != 1
+                    not isinstance(m, dict)
+                    or not isinstance(m.get("media"), dict)
+                    or not {"version", "app", "revision", "database"} <= m.keys()
+                    or m["version"] != 1
                     or m["app"] != self.app
                     or m["revision"] != self.revision
                     or names != {"database", "manifest.json", *("media/" + d for d in m["media"])}
                 ):
                     raise ValueError("Unexpected archive contents")
                 atomic_write_bytes(db, z.read("database"))
-                if _hash(db) != m["database"] or self._prepare(db) != set(m["media"]):
+                if _hash(db) != m["database"] or self._prepare(db) != m["media"]:
                     raise ValueError("Invalid database or media manifest")
                 assets = Assets(stage)
                 make_private_dirs(assets.directory)
@@ -159,6 +181,8 @@ class Archive:
             fsync_dir(db.parent)
             fsync_dir(stage)
             fault("before")
+            if destination.exists() or destination.is_symlink():
+                raise FileExistsError(destination)
             os.rename(stage, destination)
             fsync_dir(parent)
             fault("after")

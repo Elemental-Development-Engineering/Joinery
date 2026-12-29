@@ -4,9 +4,9 @@ import argparse
 import sqlite3
 from pathlib import Path
 
+from joinery.assets import Assets
 from joinery.backup import Archive
 from joinery.db.engine import create_db_engine
-from joinery.db.migrations import verify_database_file
 from joinery.lock import InstanceLock
 
 
@@ -36,8 +36,7 @@ def main() -> None:
     else:
         db = args.root / "db" / "reference.sqlite3"
         with InstanceLock(args.root, holder="operator"):
-            if verify_database_file(db) != (archive.revision,):
-                raise ValueError("Wrong schema")
+            archive.verify(db, Assets(args.root))
             if args.operation == "backup":
                 engine = create_db_engine(db)
                 try:

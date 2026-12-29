@@ -327,8 +327,24 @@ def revalidate_submitter_on_conn(
     *,
     role_scopes: dict[str, frozenset[str]],
 ) -> Actor:
-    if prop.submitter_kind == ActorKind.AGENT.value:
-        if not prop.credential_id:
+    return resolve_principal(
+        conn, prop.submitter_kind, prop.submitter_id, prop.credential_id, now, role_scopes
+    )
+
+
+def resolve_principal(
+    conn: Connection,
+    kind: str,
+    principal: str,
+    credential: str | None,
+    now: float,
+    role_scopes: dict[str, frozenset[str]],
+) -> Actor:
+    """Recompute authority on the caller's transaction without storing bearer secrets."""
+    if kind not in (ActorKind.USER.value, ActorKind.AGENT.value):
+        raise AppError(403, ErrorCode.FORBIDDEN, "Invalid principal")
+    if kind == ActorKind.AGENT.value:
+        if not credential:
             raise AppError(401, ErrorCode.UNAUTHENTICATED, "Original agent credential missing.")
         row = (
             conn.execute(
@@ -343,7 +359,7 @@ def revalidate_submitter_on_conn(
                     "JOIN users u ON u.id = a.sponsor_id "
                     "WHERE c.id = :cid AND a.id = :aid"
                 ),
-                {"cid": prop.credential_id, "aid": prop.submitter_id},
+                {"cid": credential, "aid": principal},
             )
             .mappings()
             .first()
@@ -383,7 +399,7 @@ def revalidate_submitter_on_conn(
     row = (
         conn.execute(
             text("SELECT id, role, disabled, resource_grants_json FROM users WHERE id = :id"),
-            {"id": prop.submitter_id},
+            {"id": principal},
         )
         .mappings()
         .first()

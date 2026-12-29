@@ -144,10 +144,29 @@ class Queue:
         with self.engine.begin() as c:
             now = self.clock()
             params = {"id": job.id, "ticket": job.ticket, "now": now}
-            if not c.scalar(
-                text("""SELECT 1 FROM joinery_jobs WHERE id=:id AND ticket=:ticket
+            row = (
+                c.execute(
+                    text("""SELECT * FROM joinery_jobs WHERE id=:id AND ticket=:ticket
                     AND status='running' AND due>:now"""),
-                params,
+                    params,
+                )
+                .mappings()
+                .first()
+            )
+            if row is None or (
+                job.principal,
+                job.credential,
+                job.resource,
+                job.kind,
+                job.payload,
+                job.attempt,
+            ) != (
+                row["principal"],
+                row["credential"],
+                row["resource"],
+                row["kind"],
+                json.loads(row["payload"]),
+                row["attempt"],
             ):
                 return False
             if not self.authorize(c, job, now):

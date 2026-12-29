@@ -4,12 +4,14 @@ Joinery runs **embedded inside** each consumer application backend process (Pyth
 
 ## Core boundaries
 
-- `joinery.contracts` — typed errors, request IDs, actor/provenance primitives, pagination (no product enums or routes)
+See [J7 consumer contracts](consumer-contracts.md) for the subset exercised by pinned applications.
+
+- `joinery.contracts` — actors, operation registry, pagination (no product enums or routes)
 - `joinery.db` — SQLite WAL/FK pragmas, transaction helpers, app-owned Alembic integration, readiness, online pre-migration snapshot/verification
 - `joinery.fs` / `joinery.storage` / `joinery.lock` — atomic writes, exclusive temp probes, filesystem preflight, disk-full detection, single-instance advisory locking
-- `joinery.auth` (J2) — claim/setup, Argon2id sessions, tokens, scope intersection, `ActorResolver`
-- `joinery.commands` / `joinery.review` / `joinery.audit` (J2) — transaction pipeline, idempotency, typed proposals, redacted audit
-- `joinery.web` / `joinery.mcp` / `joinery.search` (J3) — FastAPI/MCP adapters, FTS5 helpers, OpenAPI/TS snapshots
+- `joinery.auth` (J2) — claim/setup, Argon2id passwords, sessions, tokens and scope intersection
+- `joinery.commands` / `joinery.proposals` / `joinery.commands.audit` (J2) — transaction pipeline, idempotency, typed proposals, redacted audit
+- `joinery.mcp` / `joinery.search` (J3) — FastAPI/MCP adapters, FTS5 helpers, OpenAPI/TS snapshots
 - `joinery.jobs` / `joinery.assets` / `joinery.images` / `joinery.ingest` (J4) — durable leased queue, SHA-256 content-addressed blobs & attachment refs, bounded EXIF-stripped image masters/variants (JPEG/PNG/WebP, optional decode-only HEIC), policy-gated outbound HTTPS client (`links:fetch`, disabled by default)
 - `joinery.backup` (J5) — maintenance gate, online SQLite snapshot, checksummed archive manifest, fresh isolated restore
 
@@ -22,7 +24,7 @@ Joinery runs **embedded inside** each consumer application backend process (Pyth
 ## First & future consumers
 
 - **Slipcase** (first existing consumer): Work → Release → Holding catalog; adopted via compatibility-preserving adapters after J6.
-- **Corkboard** (second consumer): private visual reference library driving content-addressed blobs, multi-board attachment refs, sanitized image variants, safe URL metadata fetch (`links:fetch`), and reference curation/review.
+- **Corkboard** (second consumer): private visual reference library driving content-addressed blobs, multi-board attachment refs, sanitized image variants, inert links, and reference curation/review.
 - **Future (out of V1 scope):** **Docket** (documents/retention) and **Homestead** (household assets/projects/maintenance).
 
 ## Initial ADRs (approved)

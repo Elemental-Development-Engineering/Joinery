@@ -1,6 +1,6 @@
 # Joinery Implementation Roadmap
 
-Follows the phased dependency gates from discovery (`J0`) through two-consumer stabilization (`J7`). No code edits to Slipcase until after `J6`. Default branch is **`main`**.
+Follows the phased dependency gates from discovery (`J0`) through two-consumer stabilization (`J7`). See the [two-consumer matrix](compatibility.md) for current receipts and release gates. Default branch is **`main`**.
 
 ## J0 — Discovery & baseline (complete, PR #1)
 
@@ -32,6 +32,7 @@ Follows the phased dependency gates from discovery (`J0`) through two-consumer s
 - Generic proposal lifecycle (`PENDING`/`APPROVED`/`REJECTED`/`WITHDRAWN`), approval revalidation, atomic apply; Slipcase break-glass stays app-adapter only.
 
 ### J3 — Agent interoperability, client tooling & search
+- J3-A shared application contracts merged at `984c7bc`. J3-B authorization-aware SQLite FTS5 search merged in #9. J3-C interoperable tools merged in #10.
 - OpenAPI snapshots & TS types, thin CLI helpers, FTS5 query escaping/rebuild with ACL before pagination.
 - MCP Streamable HTTP (`mcp==2.3.0`, disabled by default, bearer gate, bounded schemas/outputs) + fresh-client interop testing.
 
@@ -50,11 +51,8 @@ Follows the phased dependency gates from discovery (`J0`) through two-consumer s
 ### J6 — Foundation `0.1` candidate gate
 - Pin candidate commit/wheel/tarball digests, complete reference acceptance, threat-model review, perf benchmarks, compatibility matrix.
 
-## Consumer gates (separate repos, after `J6`)
+## Consumer gates after J6
 
-- **S0–S2 — Slipcase adoption:** Fresh baseline acceptance, incremental compatibility-preserving PRs (`S1-A`..`S1-D`), synthetic pre-adoption archive restore + rollback drill, API/MCP/CLI parity gate.
-- **C0–C3 — Corkboard:** Product spec & ACL design (`C0`), core boards/pins/memberships/tags/favorites/inbox + local media (`C1`), agent tools + safe URL fetch + curation/proposals (`C2`), restore/export round-trip + perf/a11y/security hardening (`C3`).
-- **J7 — Two-consumer stabilization:** Freeze/internalize unused abstractions, document extension recipes for future **Docket** and **Homestead** (out of V1 scope).
-
-- **J3-A — Shared application contracts (merged to `main` @ `984c7bc`).**
-- **J3-B — Authorization-aware SQLite FTS5 search (merged, PR #9).**
+- **S0–S2 · Slipcase** adopted Joinery in a single pre-release draft. Its team verified the existing wire contracts and restored a synthetic pre-adoption archive into both builds.
+- **C0–C3 · Corkboard** exercised app-owned ACLs, private media, boards, review, export and recovery. Saving a link stays inert. Outbound retrieval remains gated.
+- **J7** records the [frozen behavior and extension recipes](consumer-contracts.md) for the two pinned drafts. Keep both consumers and Joinery pre-release pending [qualification](compatibility.md#release-qualification). Docket and Homestead remain outside V1.

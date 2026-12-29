@@ -110,7 +110,10 @@ def exercise():
         b = pw.chromium.launch(
             executable_path="/usr/bin/chromium",
             headless=True,
-            args=["--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND"],
+            args=[
+                "--disable-background-networking",
+                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+            ],
         )
         page = b.new_page(service_workers="block")
         page.set_default_timeout(30000)

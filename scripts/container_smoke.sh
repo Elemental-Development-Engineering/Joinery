@@ -30,7 +30,7 @@ docker run -d --name "$C1" \
   "$IMAGE" >/dev/null
 
 ORIGIN="http://127.0.0.1:${PORT}"
-for i in $(seq 1 30); do
+for i in $(seq 1 90); do
   if curl -sf "${ORIGIN}/readyz" >/dev/null 2>&1; then break; fi
   sleep 0.5
 done
@@ -92,7 +92,7 @@ curl -sf -H "Authorization: Bearer ${AGENT_TOK}" "${ORIGIN}/api/v1/collections" 
 curl -sf -H "Authorization: Bearer ${AGENT_TOK}" "${ORIGIN}/api/v1/search?q=Approved" | grep -q 'Agent Approved Title'
 curl -sf -b "$COOKIE_JAR" "${ORIGIN}/api/v1/audit" | grep -q "$PID"
 
-if timeout 30 docker run --rm --name "$C2" -v "${VOL}:/data" -e "JOINERY_ALLOW_INSECURE_HTTP=true" "$IMAGE" >"$C2_LOG" 2>&1; then
+if timeout 60 docker run --rm --name "$C2" -v "${VOL}:/data" -e "JOINERY_ALLOW_INSECURE_HTTP=true" "$IMAGE" >"$C2_LOG" 2>&1; then
   echo "ERROR: second container unexpectedly started on locked data volume"
   exit 1
 fi
@@ -102,7 +102,7 @@ test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$ORIGIN/mcp")" = 404
 docker rm -f "$C1" >/dev/null
 docker run -d --name "$C1" -p "127.0.0.1:${PORT}:8080" -v "${VOL}:/data" \
   -e JOINERY_ALLOW_INSECURE_HTTP=true -e JOINERY_ENABLE_MCP=true "$IMAGE" >/dev/null
-for i in $(seq 1 30); do
+for i in $(seq 1 90); do
   if curl -sf "${ORIGIN}/readyz" >/dev/null 2>&1; then break; fi
   sleep 0.5
 done

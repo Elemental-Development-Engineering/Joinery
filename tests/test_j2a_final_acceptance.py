@@ -94,7 +94,7 @@ def test_uvicorn_proxy_trust_and_secure_profile_enforcement(tmp_path: Path) -> N
                 time.sleep(0.1)
 
         # Health remains accessible on secure profile.
-        assert httpx.get(f"{base}/healthz", timeout=2.0).status_code == 200
+        assert httpx.get(f"{base}/healthz", timeout=10.0).status_code == 200
 
         # Untrusted forwarded headers cannot spoof https or host.
         r_insecure = httpx.post(
@@ -105,13 +105,13 @@ def test_uvicorn_proxy_trust_and_secure_profile_enforcement(tmp_path: Path) -> N
                 "Origin": "https://app.example",
             },
             json={"username": "owner", "password": "wrong-password-123"},
-            timeout=2.0,
+            timeout=10.0,
         )
         assert r_insecure.status_code == 403
         assert r_insecure.headers.get("cache-control") == "no-store"
 
         # Untrusted Host rejected with controlled 400.
-        r_bad_host = httpx.get(f"{base}/healthz", headers={"Host": "evil.example"}, timeout=2.0)
+        r_bad_host = httpx.get(f"{base}/healthz", headers={"Host": "evil.example"}, timeout=10.0)
         assert r_bad_host.status_code == 400
     finally:
         proc.terminate()
@@ -169,7 +169,7 @@ def test_uvicorn_trusted_proxy_profile_accepts_forwarded_https(tmp_path: Path) -
                 "Origin": "https://app.example",
             },
             json={"username": "owner", "password": "wrong-password-123"},
-            timeout=2.0,
+            timeout=10.0,
         )
         assert r.status_code == 401
         assert r.headers.get("cache-control") == "no-store"

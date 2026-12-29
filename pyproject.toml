@@ -1,6 +1,6 @@
 [project]
 name = "elemental-joinery"
-version = "0.1.0.dev0"
+version = "0.1.0rc1"
 description = "Shared foundation library for private, self-hosted, agent-ready Elemental Development applications."
 readme = "README.md"
 license = "MIT"

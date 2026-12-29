@@ -41,13 +41,15 @@ def _public(host: str) -> str:
             not addr.is_global
             or addr.is_multicast
             or addr.is_reserved
-            or (isinstance(addr, ipaddress.IPv6Address)
-            and (
-                addr.ipv4_mapped
-                or addr.sixtofour
-                or addr.teredo
-                or addr in ipaddress.ip_network("64:ff9b::/96")
-            ))
+            or (
+                isinstance(addr, ipaddress.IPv6Address)
+                and (
+                    addr.ipv4_mapped
+                    or addr.sixtofour
+                    or addr.teredo
+                    or addr in ipaddress.ip_network("64:ff9b::/96")
+                )
+            )
         ):
             raise ValueError("Non-public address")
     if not addresses:

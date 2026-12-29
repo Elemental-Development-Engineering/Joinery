@@ -15,7 +15,9 @@ from . import commands
 from . import search_store as ref_search
 
 
-class EmptyInput(BaseModel):
+class PageInput(BaseModel):
+    limit: int = Field(10, ge=1, le=20)
+    offset: int = Field(0, ge=0, le=1000000)
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
@@ -82,7 +84,7 @@ class SearchQueryIn(BaseModel):
     q: str = Field(default="", max_length=256)
     entity_type: str | None = Field(default=None, max_length=32)
     limit: int = Field(default=20, ge=1, le=100)
-    offset: int = Field(default=0, ge=0)
+    offset: int = Field(default=0, ge=0, le=1000000)
 
 
 class SearchHitOut(BaseModel):
@@ -106,8 +108,10 @@ class ProposalReceiptOut(BaseModel):
     status: str
 
 
-def query_collections(engine: Engine, actor: Actor) -> dict[str, Any]:
-    """Authorization-aware collections query shared by REST and future MCP."""
+def query_collections(
+    engine: Engine, actor: Actor, *, limit: int = -1, offset: int = 0
+) -> dict[str, Any]:
+    """Authorization-aware collections query shared by REST and MCP."""
     require_scopes(actor, ("items:read",))
     if actor.resource_grants is not None:
         if not actor.resource_grants:
@@ -119,16 +123,19 @@ def query_collections(engine: Engine, actor: Actor) -> dict[str, Any]:
             rows = conn.execute(
                 text(
                     "SELECT id, title, revision, created_at FROM collections "  # noqa: S608
-                    f"WHERE id IN ({placeholders}) ORDER BY created_at, id"
+                    f"WHERE id IN ({placeholders}) "
+                    "ORDER BY created_at, id LIMIT :lim OFFSET :off"
                 ),
-                params,
+                {**params, "lim": limit, "off": offset},
             ).mappings()
             return {"items": [dict(r) for r in rows]}
-    return {"items": commands.list_collections(engine)}
+    return {"items": commands.list_collections(engine, limit, offset)}
 
 
-def query_items(engine: Engine, actor: Actor) -> dict[str, Any]:
-    """Authorization-aware items query shared by REST and future MCP."""
+def query_items(
+    engine: Engine, actor: Actor, *, limit: int = -1, offset: int = 0
+) -> dict[str, Any]:
+    """Authorization-aware items query shared by REST and MCP."""
     require_scopes(actor, ("items:read",))
     if actor.resource_grants is not None:
         if not actor.resource_grants:
@@ -140,12 +147,13 @@ def query_items(engine: Engine, actor: Actor) -> dict[str, Any]:
             rows = conn.execute(
                 text(
                     "SELECT id, collection_id, name, note, revision, created_at "  # noqa: S608
-                    f"FROM items WHERE collection_id IN ({placeholders}) ORDER BY created_at, id"
+                    f"FROM items WHERE collection_id IN ({placeholders}) "
+                    "ORDER BY created_at, id LIMIT :lim OFFSET :off"
                 ),
-                params,
+                {**params, "lim": limit, "off": offset},
             ).mappings()
             return {"items": [dict(r) for r in rows]}
-    return {"items": commands.list_items(engine)}
+    return {"items": commands.list_items(engine, limit, offset)}
 
 
 def _make_create_collection(m: BaseModel) -> commands.CreateCollectionCmd:
@@ -182,7 +190,7 @@ def build_application_registry() -> ApplicationRegistry:
             version=1,
             title="List collections",
             description="Return collections visible to the caller.",
-            input_model=EmptyInput,
+            input_model=PageInput,
             output_model=CollectionListOut,
             read_only=True,
             required_scopes=("items:read",),
@@ -197,7 +205,7 @@ def build_application_registry() -> ApplicationRegistry:
             version=1,
             title="List items",
             description="Return items visible to the caller.",
-            input_model=EmptyInput,
+            input_model=PageInput,
             output_model=ItemListOut,
             read_only=True,
             required_scopes=("items:read",),

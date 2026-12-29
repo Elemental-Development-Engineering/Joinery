@@ -11,21 +11,26 @@ from joinery.errors import AppError, ErrorCode
 from sqlalchemy import Engine, text
 
 
-def list_collections(engine: Engine) -> list[dict[str, Any]]:
+def list_collections(engine: Engine, limit: int = -1, offset: int = 0) -> list[dict[str, Any]]:
     with engine.connect() as conn:
         rows = conn.execute(
-            text("SELECT id, title, revision, created_at FROM collections ORDER BY created_at, id")
+            text(
+                "SELECT id, title, revision, created_at FROM collections "
+                "ORDER BY created_at, id LIMIT :lim OFFSET :off"
+            ),
+            {"lim": limit, "off": offset},
         ).mappings()
         return [dict(r) for r in rows]
 
 
-def list_items(engine: Engine) -> list[dict[str, Any]]:
+def list_items(engine: Engine, limit: int = -1, offset: int = 0) -> list[dict[str, Any]]:
     with engine.connect() as conn:
         rows = conn.execute(
             text(
                 "SELECT id, collection_id, name, note, revision, created_at "
-                "FROM items ORDER BY created_at, id"
-            )
+                "FROM items ORDER BY created_at, id LIMIT :lim OFFSET :off"
+            ),
+            {"lim": limit, "off": offset},
         ).mappings()
         return [dict(r) for r in rows]
 

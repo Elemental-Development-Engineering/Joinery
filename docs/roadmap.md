@@ -57,4 +57,4 @@ Follows the phased dependency gates from discovery (`J0`) through two-consumer s
 - **J7 — Two-consumer stabilization:** Freeze/internalize unused abstractions, document extension recipes for future **Docket** and **Homestead** (out of V1 scope).
 
 - **J3-A — Shared application contracts (merged to `main` @ `984c7bc`).**
-- **J3-B — Authorization-aware SQLite FTS5 search (in review, PR #9).**
+- **J3-B — Authorization-aware SQLite FTS5 search (merged, PR #9).**

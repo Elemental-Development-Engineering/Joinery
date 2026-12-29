@@ -16,7 +16,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-docker build -f examples/reference-app/Dockerfile -t "$IMAGE" .
+set --
+if [ -n "${JOINERY_BUILD_CA:-}" ]; then
+  set -- --secret "id=build_ca,src=$JOINERY_BUILD_CA"
+fi
+docker build "$@" -f examples/reference-app/Dockerfile -t "$IMAGE" .
 docker volume create "$VOL" >/dev/null
 
 docker run -d --name "$C1" \
@@ -94,12 +98,27 @@ if timeout 30 docker run --rm --name "$C2" -v "${VOL}:/data" -e "JOINERY_ALLOW_I
 fi
 grep -qi 'InstanceInUse\|already locked' "$C2_LOG"
 
-docker restart "$C1" >/dev/null
+test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$ORIGIN/mcp")" = 404
+docker rm -f "$C1" >/dev/null
+docker run -d --name "$C1" -p "127.0.0.1:${PORT}:8080" -v "${VOL}:/data" \
+  -e JOINERY_ALLOW_INSECURE_HTTP=true -e JOINERY_ENABLE_MCP=true "$IMAGE" >/dev/null
 for i in $(seq 1 30); do
   if curl -sf "${ORIGIN}/readyz" >/dev/null 2>&1; then break; fi
   sleep 0.5
 done
 curl -sf -b "$COOKIE_JAR" "${ORIGIN}/api/v1/collections" | grep -q 'Agent Approved Title'
+
+sdk_call() {
+  payload=$1
+  shift
+  printf '%s\n%s\n' "$AGENT_TOK" "$payload" | docker exec -i "$C1" sh -c '
+    read -r JOINERY_TOKEN
+    export JOINERY_TOKEN
+    python -m joinery.cli http://127.0.0.1:8080/mcp "$@"
+  ' sh "$@"
+}
+sdk_call '' | grep -q search.query
+sdk_call '{"q":"Approved"}' search.query | grep -q 'Agent Approved Title'
 
 curl -sf -b "$COOKIE_JAR" -X POST "${ORIGIN}/api/v1/agents/${AID}/credentials/${CRED_ID}/revoke" \
   -H "Origin: ${ORIGIN}" -H "X-CSRF-Token: ${CSRF}" >/dev/null

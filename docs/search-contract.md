@@ -23,3 +23,7 @@
 
 ## Planned J3-C (MCP) integration
 - Official MCP SDK Streamable HTTP endpoint reusing J2-B bearer auth, `ApplicationRegistry.export_catalog()`, `search.query`, `Pipeline`, and `ProposalService`.
+
+### J3-C prerequisite
+
+Match title and body against the canonical row before pagination. Stale documents fail closed until reindexed. The canonical collection determines access even if an indexed resource ID is obsolete. Rebuild resolves the session again on the write connection after BEGIN IMMEDIATE.

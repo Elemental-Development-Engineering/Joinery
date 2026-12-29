@@ -65,4 +65,5 @@ mypy_path = "packages/python/src:examples/reference-app/src"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["examples/reference-app/src"]
 addopts = "-ra"
